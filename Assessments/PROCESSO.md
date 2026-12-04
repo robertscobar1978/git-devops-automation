@@ -5,12 +5,26 @@ Padrão para gerar o relatório HTML dos assessments de SQL Server dos clientes 
 
 | Arquivo | Para que serve |
 |---|---|
-| `SQL_Server_Assessment_Profissional_v12.sql` | Script executado no cliente (somente leitura). Gera os resultsets que vão para o `.rpt`. |
-| `Gerar-RelatorioAssessment_v12.ps1` | Alternativa quando dá para rodar direto da máquina: executa o script e grava o HTML pronto. |
+| `SQL_Server_Assessment_Profissional_v13.sql` | Script executado no cliente (somente leitura), SQL Server 2012 a 2025. Gera os resultsets que vão para o `.rpt`. |
+| `Gerar-RelatorioAssessment_v13.ps1` | Alternativa quando dá para rodar direto da máquina: executa o script e grava o HTML pronto. |
 | `Papel Solo.docx` | Papel timbrado Solo (origem das imagens do cabeçalho e do rodapé). |
 | `Assessment_Calcenter_PENINSULA_SQL2017_v2.html` | Modelo de saída: estrutura e estilo que todo relatório deve seguir. |
 | `gerador/gerar_html_assessment.py` | Converte o `.rpt` no HTML do modelo. |
 | `gerador/template/` | Cabeçalho (CSS, scripts das guias, imagens do papel Solo) e rodapé Solo, extraídos do modelo. |
+
+## Novidade da v13
+
+O script roda em **SQL Server 2012, 2014 e 2016** (a v12 exigia 2017+ e falhava no 2014 com erros de
+`STRING_AGG`, `WITHIN GROUP` e `DROP TABLE IF EXISTS`). As colunas e seções da saída são as mesmas, então o
+gerador e o `.ps1` não mudam. Nas versões antigas:
+
+- `STRING_AGG` virou `FOR XML PATH` e `DROP TABLE IF EXISTS` virou `IF OBJECT_ID(...) IS NOT NULL DROP TABLE`.
+- DMVs e colunas novas são lidas por SQL dinâmico só quando existem. Alternativas: `sys.dm_os_windows_info` +
+  `@@VERSION` (sistema operacional), `DBCC LOGINFO` (VLFs), `xp_fixeddrives` (unidades), total do version store,
+  `DBCC DBINFO` (último CHECKDB), ErrorLog (sockets/cores e Instant File Initialization), `sys.dm_os_nodes` (NUMA).
+- Colunas que só existem nas versões novas (`is_query_store_on`, `seeding_mode_desc`, `basic_features`,
+  `cluster_type_desc` etc.) aparecem vazias.
+- O checklist mostra 2012 e 2014 como fora do suporte estendido (CRÍTICO) e 2016 com a data de fim (14/07/2026).
 
 ## Novidade da v12
 
@@ -23,7 +37,7 @@ Essas bases não acompanham o failover: avaliar incluir no AG (precisa de FULL +
 
 ## Fluxo
 
-1. No cliente, abrir o `SQL_Server_Assessment_Profissional_v12.sql` no SSMS.
+1. No cliente, abrir o `SQL_Server_Assessment_Profissional_v13.sql` no SSMS.
 2. Deixar `@Modo = 1`, `@GerarHTML = 1` e `@SomenteHTML = 0` (padrão do script).
 3. Em Ferramentas > Opções > Resultados da Consulta > SQL Server > Resultados para Texto: formato de saída
    **delimitado por tab** e número máximo de caracteres por coluna **8192** (configuração recomendada).
