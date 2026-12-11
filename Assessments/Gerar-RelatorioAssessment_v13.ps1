@@ -1,9 +1,9 @@
 ﻿<#
 .SYNOPSIS
-    Executa o SQL Server Assessment v12 (Solo Network) e grava o relatório HTML.
+    Executa o SQL Server Assessment v13 (Solo Network) e grava o relatório HTML.
 
 .DESCRIPTION
-    Lê o script SQL_Server_Assessment_Profissional_v12.sql, ativa @GerarHTML/@SomenteHTML,
+    Lê o script SQL_Server_Assessment_Profissional_v13.sql, ativa @GerarHTML/@SomenteHTML,
     executa na instância informada e salva o relatório em UTF-8, pronto para abrir no navegador.
     V11: relatório organizado em guias (Visão Geral, Atenção, Databases, ... Alta Disponibilidade,
     Checklist) e coleta de Log Shipping (configuração, jobs, atrasos x limites e erros).
@@ -12,18 +12,18 @@
     Não depende do módulo SqlServer (usa System.Data.SqlClient do .NET).
 
 .EXAMPLE
-    .\Gerar-RelatorioAssessment_v12.ps1 -Instancia "SRV-SQL01\PRODUCAO" -Cliente "TCE-PR" -Abrir
+    .\Gerar-RelatorioAssessment_v13.ps1 -Instancia "SRV-SQL01\PRODUCAO" -Cliente "TCE-PR" -Abrir
 
 .EXAMPLE
-    .\Gerar-RelatorioAssessment_v12.ps1 -Instancia "10.0.0.15,1433" -Usuario "usr_assessment" -Cliente "Cliente X" -ConfiarCertificado
+    .\Gerar-RelatorioAssessment_v13.ps1 -Instancia "10.0.0.15,1433" -Usuario "usr_assessment" -Cliente "Cliente X" -ConfiarCertificado
 
 .EXAMPLE
     # Instância muito grande ou horário de pico: pula a coleta de fragmentação de índices
-    .\Gerar-RelatorioAssessment_v12.ps1 -Instancia "SRV-SQL01" -Cliente "Cliente X" -SemFragmentacao
+    .\Gerar-RelatorioAssessment_v13.ps1 -Instancia "SRV-SQL01" -Cliente "Cliente X" -SemFragmentacao
 
 .EXAMPLE
     # Avalia fragmentação só de índices com 5.000 páginas ou mais (~40 MB)
-    .\Gerar-RelatorioAssessment_v12.ps1 -Instancia "SRV-SQL01" -FragMinPaginas 5000
+    .\Gerar-RelatorioAssessment_v13.ps1 -Instancia "SRV-SQL01" -FragMinPaginas 5000
 #>
 [CmdletBinding()]
 param(
@@ -32,7 +32,7 @@ param(
 
     [string]$Cliente = '',
 
-    [string]$Script = (Join-Path $PSScriptRoot 'SQL_Server_Assessment_Profissional_v12.sql'),
+    [string]$Script = (Join-Path $PSScriptRoot 'SQL_Server_Assessment_Profissional_v13.sql'),
 
     [string]$PastaSaida = (Get-Location).Path,
 
@@ -83,7 +83,7 @@ $lotes = [regex]::Split($sql, '^\s*GO\s*$', [Text.RegularExpressions.RegexOption
 $csb = New-Object System.Data.SqlClient.SqlConnectionStringBuilder
 $csb['Data Source']      = $Instancia
 $csb['Initial Catalog']  = 'master'
-$csb['Application Name'] = 'Solo Network - SQL Server Assessment v12'
+$csb['Application Name'] = 'Solo Network - SQL Server Assessment v13'
 $csb['Connect Timeout']  = 15
 if ($Usuario) {
     $cred = Get-Credential -UserName $Usuario -Message "Senha do login SQL '$Usuario' em $Instancia"
@@ -118,8 +118,9 @@ try {
         $cmd = $conn.CreateCommand()
         $cmd.CommandText    = $lote
         $cmd.CommandTimeout = $TimeoutSegundos
-        $r = $cmd.ExecuteReader()
+        $r = $null
         try {
+            $r = $cmd.ExecuteReader()
             do {
                 $iXml = -1; $iTxt = -1
                 for ($i = 0; $i -lt $r.FieldCount; $i++) {
@@ -134,7 +135,17 @@ try {
                 }
             } while ($r.NextResult())
         }
-        finally { $r.Close() }
+        catch [System.Data.SqlClient.SqlException] {
+            # v13.1: o SQL Server pode sinalizar "A severe error occurred on the current command" por um erro já
+            # tratado no TRY/CATCH do script. Se o HTML já foi lido, grava assim mesmo; senão, interrompe.
+            if ($html -or $partes.Count -gt 0) {
+                Write-Warning ("O SQL Server retornou um erro depois do relatório (o HTML foi gravado mesmo assim): {0}" -f $_.Exception.Message)
+            } else {
+                Write-Warning 'Rode o .sql no SSMS nesta instância e envie a aba Mensagens para identificar a etapa que falhou.'
+                throw
+            }
+        }
+        finally { if ($r) { $r.Close() } }
     }
 }
 finally { $conn.Close() }

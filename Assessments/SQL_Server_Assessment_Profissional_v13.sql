@@ -1,16 +1,56 @@
 ﻿/*
 ===============================================================================
- SQL SERVER ASSESSMENT / DISCOVERY - V12  (Solo Network)
- Baseline: SQL Server 2017+
- Compatibilidade: SQL Server 2017, 2019, 2022 e 2025
+ SQL SERVER ASSESSMENT / DISCOVERY - V13  (Solo Network)
+ Baseline: SQL Server 2012+
+ Compatibilidade: SQL Server 2012, 2014, 2016, 2017, 2019, 2022 e 2025
  Objetivo: levantamento técnico não invasivo de uma nova instância.
 
  - Somente leitura/coleta.
  - Não cria objetos permanentes (apenas tabelas temporárias #).
  - Não altera configurações, bancos, AGs, endpoints ou jobs.
- - SQL Server 2017 (14.x) é a versão mínima suportada.
+ - SQL Server 2012 (11.x) é a versão mínima suportada.
  - Algumas informações dependem das permissões da conta de execução
    (recomendado: sysadmin ou VIEW SERVER STATE + acesso de leitura à msdb).
+
+ NOVIDADES DA V13.4 (12/2026)
+ - SQL Server 2012/2014: o ErrorLog não é lido por padrão (@LerErrorLog = NULL ->
+   automático). No 2014 SP3 o xp_readerrorlog dentro de INSERT...EXEC fazia o primeiro
+   resultset seguinte falhar com "A severe error occurred". Sockets/cores e IFI ficam
+   N/D e os avisos de I/O > 15 s não são buscados nessas versões.
+
+ NOVIDADES DA V13.2 (12/2026)
+ - Mensagens "[etapa] ..." (RAISERROR WITH NOWAIT) mostram no SSMS/PowerShell em que
+   ponto a coleta está; se houver erro, a última etapa exibida indica onde parou.
+ - Novos parâmetros @LerErrorLog e @UsarDBCC (1 = padrão) para desligar a leitura do
+   ErrorLog e os DBCC LOGINFO/DBINFO se a instância não tolerar.
+
+ NOVIDADES DA V13.1 (12/2026)
+ - Correção: no SQL Server 2014 o .ps1 falhava no fim com "A severe error occurred
+   on the current command" (o script terminava, mas o HTML era descartado). As
+   chamadas xp_readerrorlog, xp_fixeddrives, DBCC LOGINFO e DBCC DBINFO agora só
+   rodam com permissão e em alvos válidos: ErrorLogs que existem (xp_enumerrorlogs),
+   databases ONLINE, acessíveis, MULTI_USER, sem snapshot e, em AG, só na primária.
+ - .ps1: se o SQL Server devolver esse erro depois de o HTML já ter sido lido, grava
+   o relatório mesmo assim e mostra o aviso.
+
+ NOVIDADES DA V13
+ - Compatível com SQL Server 2012, 2014 e 2016 (antes: somente 2017+), sem
+   mudar as colunas e seções da saída (o gerador .rpt -> HTML e o .ps1 seguem
+   funcionando):
+   . STRING_AGG trocado por FOR XML PATH; DROP TABLE IF EXISTS trocado por
+     IF OBJECT_ID(...) IS NOT NULL DROP TABLE.
+   . DMVs e colunas que não existem nas versões antigas são lidas por SQL
+     dinâmico, só quando existem, com alternativa quando não existem:
+     sys.dm_os_host_info -> sys.dm_os_windows_info + @@VERSION;
+     sys.dm_db_log_info -> DBCC LOGINFO; sys.dm_os_enumerate_fixed_drives ->
+     xp_fixeddrives; sys.dm_tran_version_store_space_usage -> total do
+     version store (tempdb.sys.dm_db_file_space_usage); LastGoodCheckDbTime ->
+     DBCC DBINFO; socket_count/cores_per_socket -> ErrorLog; numa_node_count ->
+     sys.dm_os_nodes; sql_memory_model_desc -> locked pages em uso;
+     instant_file_initialization_enabled -> ErrorLog.
+   . Colunas exclusivas das versões novas (is_query_store_on, seeding_mode_desc,
+     basic_features, cluster_type_desc...) ficam vazias nas versões antigas.
+ - Datas de fim de suporte de 2012, 2014 e 2016 no checklist (ciclo de vida).
 
  NOVIDADES DA V12
  - Always On: nova seção "Databases fora dos AGs" (grupo 04) com as bases de
@@ -64,7 +104,7 @@
     (se o conteúdo vier cortado: Ferramentas > Opções > Resultados da Consulta
      > SQL Server > Resultados para Grade > Dados XML = Ilimitado).
  b) PowerShell (recomendado, grava o .html direto):
-    .\Gerar-RelatorioAssessment_v12.ps1 -Instancia "SERVIDOR\INSTANCIA" -Cliente "Nome do Cliente"
+    .\Gerar-RelatorioAssessment_v13.ps1 -Instancia "SERVIDOR\INSTANCIA" -Cliente "Nome do Cliente"
 ===============================================================================
 */
 USE [master];
@@ -88,9 +128,13 @@ DECLARE @Cliente nvarchar(200) = N'';  /* nome do cliente exibido na capa do rel
 DECLARE @HtmlMaxLinhas int = 500;      /* máximo de linhas por tabela de detalhe no HTML */
 DECLARE @ColetarFragmentacao bit = 1;  /* V10: 0 = não coleta fragmentação (instâncias muito grandes / horário de pico) */
 DECLARE @FragMinPaginas int = 1000;    /* V10: ignora índices menores que isso (~8 MB) */
+DECLARE @LerErrorLog bit = NULL;       /* V13.4: ErrorLog (xp_readerrorlog / xp_enumerrorlogs). NULL = automático (lê no 2016+, não lê no 2012/2014); 1 = sempre; 0 = nunca */
+DECLARE @UsarDBCC bit = 1;             /* V13.2: 0 = não roda DBCC LOGINFO / DBCC DBINFO (SQL 2014 e anteriores) */
 
+/* V13: ProductMajorVersion não existe em builds antigos do 2012/2014; usa o 1º número de ProductVersion */
 DECLARE @ProductMajorVersion int =
-    TRY_CONVERT(int, SERVERPROPERTY('ProductMajorVersion'));
+    COALESCE(TRY_CONVERT(int, SERVERPROPERTY('ProductMajorVersion')),
+             TRY_CONVERT(int, PARSENAME(CONVERT(nvarchar(128), SERVERPROPERTY('ProductVersion')), 4)));
 
 DECLARE @ProductVersion nvarchar(128) =
     CONVERT(nvarchar(128), SERVERPROPERTY('ProductVersion'));
@@ -113,11 +157,14 @@ DECLARE @ServerName nvarchar(128) =
 DECLARE @AssessmentDate datetime =
     GETDATE();
 
-DECLARE @ScriptVersao nvarchar(20) = N'v12';
+DECLARE @ScriptVersao nvarchar(20) = N'v13.4';
 
 /* Fim do suporte estendido Microsoft por versão principal (NULL = não mapeado) */
 DECLARE @FimSuporte date =
     CASE @ProductMajorVersion
+        WHEN 11 THEN '20220712'   /* SQL Server 2012 */
+        WHEN 12 THEN '20240709'   /* SQL Server 2014 */
+        WHEN 13 THEN '20260714'   /* SQL Server 2016 */
         WHEN 14 THEN '20271012'   /* SQL Server 2017 */
         WHEN 15 THEN '20300108'   /* SQL Server 2019 */
         WHEN 16 THEN '20330111'   /* SQL Server 2022 */
@@ -137,33 +184,96 @@ BEGIN
 END;
 
 PRINT '==============================================================';
-PRINT ' SQL SERVER ASSESSMENT / DISCOVERY - V12';
+PRINT ' SQL SERVER ASSESSMENT / DISCOVERY - ' + UPPER(@ScriptVersao);
 PRINT ' SQL Server: ' + ISNULL(@ProductVersion,'N/D');
 PRINT ' Product Level: ' + ISNULL(@ProductLevel,'N/D');
 PRINT ' Edition: ' + ISNULL(@Edition,'N/D');
-PRINT ' Baseline: SQL Server 2017+';
+PRINT ' Baseline: SQL Server 2012+';
 PRINT '==============================================================';
 
-IF @ProductMajorVersion IS NULL OR @ProductMajorVersion < 14
+IF @ProductMajorVersion IS NULL OR @ProductMajorVersion < 11
 BEGIN
-    RAISERROR('Esta versão do Assessment requer SQL Server 2017 (14.x) ou superior.', 16, 1);
+    RAISERROR('Esta versão do Assessment requer SQL Server 2012 (11.x) ou superior.', 16, 1);
     RETURN;
 END;
 
 /* ============================================================================
    LIMPEZA DE TEMPORÁRIAS (permite reexecutar na mesma sessão)
 ============================================================================ */
-DROP TABLE IF EXISTS #Dashboard, #AssessmentSummary, #LogSpace, #Secoes, #ColetaErros, #Achados,
-    #D01_Instancia, #D02_Hardware, #D02_HostInfo, #D02_Servicos, #D03_ClusterNodes, #D03_ClusterProps,
-    #D04_AGs, #D04_Replicas, #D04_Databases, #D04_ForaAG, #D04_Cluster, #D05_LinkedServers, #D06_Endpoints,
-    #D07_Databases, #D08_Arquivos, #D08_Volumes, #D08_Drives, #D09_TempdbArquivos, #D09_VersionStore,
-    #D10_Backups, #D11_Jobs, #D11_Alertas, #D12_Logins, #D13_Config, #D13_ConfigPendente,
-    #D14_ProcessMemory, #D14_SysMemory, #D14_PLE, #D14_CPU, #D15_IOLatencia, #D15_IOPorDB,
-    #IOWarningResults, #D16_SuspectPages, #D16_TraceFlags, #D17_BufferPool, #D17_VLF, #D18_Waits,
-    #D19_Permissoes, #D19_ServerRoles, #D19_PoliticaSenha, #D20_Objetos, #V10_FragBase, #D20_Fragmentacao,
-    #D20_FragResumo, #D20_MissingIndexes, #D21_TopDuracao, #D21_TopCPU, #D22_Sessoes, #D23_BackupHist,
-    #D23_BackupLog, #D24_JobAgenda, #V11_LSJob, #D25_LSPrimario, #D25_LSSecundario, #D25_LSMonitor,
-    #D25_LSJobs, #D25_LSErros, #V11_HtmlDet;
+/* V13: DROP TABLE IF EXISTS só existe a partir do 2016 */
+IF OBJECT_ID('tempdb..#Dashboard') IS NOT NULL DROP TABLE #Dashboard;
+IF OBJECT_ID('tempdb..#AssessmentSummary') IS NOT NULL DROP TABLE #AssessmentSummary;
+IF OBJECT_ID('tempdb..#LogSpace') IS NOT NULL DROP TABLE #LogSpace;
+IF OBJECT_ID('tempdb..#Secoes') IS NOT NULL DROP TABLE #Secoes;
+IF OBJECT_ID('tempdb..#ColetaErros') IS NOT NULL DROP TABLE #ColetaErros;
+IF OBJECT_ID('tempdb..#Achados') IS NOT NULL DROP TABLE #Achados;
+IF OBJECT_ID('tempdb..#D01_Instancia') IS NOT NULL DROP TABLE #D01_Instancia;
+IF OBJECT_ID('tempdb..#D02_Hardware') IS NOT NULL DROP TABLE #D02_Hardware;
+IF OBJECT_ID('tempdb..#D02_HostInfo') IS NOT NULL DROP TABLE #D02_HostInfo;
+IF OBJECT_ID('tempdb..#D02_Servicos') IS NOT NULL DROP TABLE #D02_Servicos;
+IF OBJECT_ID('tempdb..#D03_ClusterNodes') IS NOT NULL DROP TABLE #D03_ClusterNodes;
+IF OBJECT_ID('tempdb..#D03_ClusterProps') IS NOT NULL DROP TABLE #D03_ClusterProps;
+IF OBJECT_ID('tempdb..#D04_AGs') IS NOT NULL DROP TABLE #D04_AGs;
+IF OBJECT_ID('tempdb..#D04_Replicas') IS NOT NULL DROP TABLE #D04_Replicas;
+IF OBJECT_ID('tempdb..#D04_Databases') IS NOT NULL DROP TABLE #D04_Databases;
+IF OBJECT_ID('tempdb..#D04_ForaAG') IS NOT NULL DROP TABLE #D04_ForaAG;
+IF OBJECT_ID('tempdb..#D04_Cluster') IS NOT NULL DROP TABLE #D04_Cluster;
+IF OBJECT_ID('tempdb..#D05_LinkedServers') IS NOT NULL DROP TABLE #D05_LinkedServers;
+IF OBJECT_ID('tempdb..#D06_Endpoints') IS NOT NULL DROP TABLE #D06_Endpoints;
+IF OBJECT_ID('tempdb..#D07_Databases') IS NOT NULL DROP TABLE #D07_Databases;
+IF OBJECT_ID('tempdb..#D08_Arquivos') IS NOT NULL DROP TABLE #D08_Arquivos;
+IF OBJECT_ID('tempdb..#D08_Volumes') IS NOT NULL DROP TABLE #D08_Volumes;
+IF OBJECT_ID('tempdb..#D08_Drives') IS NOT NULL DROP TABLE #D08_Drives;
+IF OBJECT_ID('tempdb..#D09_TempdbArquivos') IS NOT NULL DROP TABLE #D09_TempdbArquivos;
+IF OBJECT_ID('tempdb..#D09_VersionStore') IS NOT NULL DROP TABLE #D09_VersionStore;
+IF OBJECT_ID('tempdb..#D10_Backups') IS NOT NULL DROP TABLE #D10_Backups;
+IF OBJECT_ID('tempdb..#D11_Jobs') IS NOT NULL DROP TABLE #D11_Jobs;
+IF OBJECT_ID('tempdb..#D11_Alertas') IS NOT NULL DROP TABLE #D11_Alertas;
+IF OBJECT_ID('tempdb..#D12_Logins') IS NOT NULL DROP TABLE #D12_Logins;
+IF OBJECT_ID('tempdb..#D13_Config') IS NOT NULL DROP TABLE #D13_Config;
+IF OBJECT_ID('tempdb..#D13_ConfigPendente') IS NOT NULL DROP TABLE #D13_ConfigPendente;
+IF OBJECT_ID('tempdb..#D14_ProcessMemory') IS NOT NULL DROP TABLE #D14_ProcessMemory;
+IF OBJECT_ID('tempdb..#D14_SysMemory') IS NOT NULL DROP TABLE #D14_SysMemory;
+IF OBJECT_ID('tempdb..#D14_PLE') IS NOT NULL DROP TABLE #D14_PLE;
+IF OBJECT_ID('tempdb..#D14_CPU') IS NOT NULL DROP TABLE #D14_CPU;
+IF OBJECT_ID('tempdb..#D15_IOLatencia') IS NOT NULL DROP TABLE #D15_IOLatencia;
+IF OBJECT_ID('tempdb..#D15_IOPorDB') IS NOT NULL DROP TABLE #D15_IOPorDB;
+IF OBJECT_ID('tempdb..#IOWarningResults') IS NOT NULL DROP TABLE #IOWarningResults;
+IF OBJECT_ID('tempdb..#D16_SuspectPages') IS NOT NULL DROP TABLE #D16_SuspectPages;
+IF OBJECT_ID('tempdb..#D16_TraceFlags') IS NOT NULL DROP TABLE #D16_TraceFlags;
+IF OBJECT_ID('tempdb..#D17_BufferPool') IS NOT NULL DROP TABLE #D17_BufferPool;
+IF OBJECT_ID('tempdb..#D17_VLF') IS NOT NULL DROP TABLE #D17_VLF;
+IF OBJECT_ID('tempdb..#D18_Waits') IS NOT NULL DROP TABLE #D18_Waits;
+IF OBJECT_ID('tempdb..#D19_Permissoes') IS NOT NULL DROP TABLE #D19_Permissoes;
+IF OBJECT_ID('tempdb..#D19_ServerRoles') IS NOT NULL DROP TABLE #D19_ServerRoles;
+IF OBJECT_ID('tempdb..#D19_PoliticaSenha') IS NOT NULL DROP TABLE #D19_PoliticaSenha;
+IF OBJECT_ID('tempdb..#D20_Objetos') IS NOT NULL DROP TABLE #D20_Objetos;
+IF OBJECT_ID('tempdb..#V10_FragBase') IS NOT NULL DROP TABLE #V10_FragBase;
+IF OBJECT_ID('tempdb..#D20_Fragmentacao') IS NOT NULL DROP TABLE #D20_Fragmentacao;
+IF OBJECT_ID('tempdb..#D20_FragResumo') IS NOT NULL DROP TABLE #D20_FragResumo;
+IF OBJECT_ID('tempdb..#D20_MissingIndexes') IS NOT NULL DROP TABLE #D20_MissingIndexes;
+IF OBJECT_ID('tempdb..#D21_TopDuracao') IS NOT NULL DROP TABLE #D21_TopDuracao;
+IF OBJECT_ID('tempdb..#D21_TopCPU') IS NOT NULL DROP TABLE #D21_TopCPU;
+IF OBJECT_ID('tempdb..#D22_Sessoes') IS NOT NULL DROP TABLE #D22_Sessoes;
+IF OBJECT_ID('tempdb..#D23_BackupHist') IS NOT NULL DROP TABLE #D23_BackupHist;
+IF OBJECT_ID('tempdb..#D23_BackupLog') IS NOT NULL DROP TABLE #D23_BackupLog;
+IF OBJECT_ID('tempdb..#D24_JobAgenda') IS NOT NULL DROP TABLE #D24_JobAgenda;
+IF OBJECT_ID('tempdb..#V11_LSJob') IS NOT NULL DROP TABLE #V11_LSJob;
+IF OBJECT_ID('tempdb..#D25_LSPrimario') IS NOT NULL DROP TABLE #D25_LSPrimario;
+IF OBJECT_ID('tempdb..#D25_LSSecundario') IS NOT NULL DROP TABLE #D25_LSSecundario;
+IF OBJECT_ID('tempdb..#D25_LSMonitor') IS NOT NULL DROP TABLE #D25_LSMonitor;
+IF OBJECT_ID('tempdb..#D25_LSJobs') IS NOT NULL DROP TABLE #D25_LSJobs;
+IF OBJECT_ID('tempdb..#D25_LSErros') IS NOT NULL DROP TABLE #D25_LSErros;
+IF OBJECT_ID('tempdb..#V11_HtmlDet') IS NOT NULL DROP TABLE #V11_HtmlDet;
+IF OBJECT_ID('tempdb..#V13_Host') IS NOT NULL DROP TABLE #V13_Host;
+IF OBJECT_ID('tempdb..#V13_ErrLog') IS NOT NULL DROP TABLE #V13_ErrLog;
+IF OBJECT_ID('tempdb..#V13_CheckDB') IS NOT NULL DROP TABLE #V13_CheckDB;
+IF OBJECT_ID('tempdb..#V13_DbInfo') IS NOT NULL DROP TABLE #V13_DbInfo;
+IF OBJECT_ID('tempdb..#V13_LogInfo') IS NOT NULL DROP TABLE #V13_LogInfo;
+IF OBJECT_ID('tempdb..#V13_FixedDrives') IS NOT NULL DROP TABLE #V13_FixedDrives;
+IF OBJECT_ID('tempdb..#V13_Cols') IS NOT NULL DROP TABLE #V13_Cols;
+IF OBJECT_ID('tempdb..#V13_CpuPts') IS NOT NULL DROP TABLE #V13_CpuPts;
+IF OBJECT_ID('tempdb..#V13_Logs') IS NOT NULL DROP TABLE #V13_Logs;
 
 /* Registro das seções de detalhe (usado para exibir no SSMS e montar o HTML) */
 CREATE TABLE #Secoes
@@ -199,11 +309,10 @@ DECLARE @Dashboard_InstanceName nvarchar(128) =
 DECLARE @Dashboard_ProductVersion nvarchar(128) =
     CONVERT(nvarchar(128), SERVERPROPERTY('ProductVersion'));
 
-DECLARE @Dashboard_ProductMajorVersion int =
-    CONVERT(int, SERVERPROPERTY('ProductMajorVersion'));
+DECLARE @Dashboard_ProductMajorVersion int = @ProductMajorVersion;
 
 DECLARE @Dashboard_SQLServerVersion nvarchar(128) =
-    CASE CONVERT(int, SERVERPROPERTY('ProductMajorVersion'))
+    CASE @ProductMajorVersion
         WHEN 17 THEN 'SQL Server 2025'
         WHEN 16 THEN 'SQL Server 2022'
         WHEN 15 THEN 'SQL Server 2019'
@@ -216,7 +325,7 @@ DECLARE @Dashboard_SQLServerVersion nvarchar(128) =
     END;
 
 DECLARE @Dashboard_ProductBuild nvarchar(128) =
-    CONVERT(nvarchar(128), SERVERPROPERTY('ProductBuild'));
+    COALESCE(CONVERT(nvarchar(128), SERVERPROPERTY('ProductBuild')), PARSENAME(@Dashboard_ProductVersion, 2));
 DECLARE @Dashboard_Edition nvarchar(128) =
     CONVERT(nvarchar(128), SERVERPROPERTY('Edition'));
 
@@ -273,11 +382,72 @@ DECLARE @Dashboard_HostPlatform nvarchar(128) = N'N/D';
 DECLARE @Dashboard_HostDistribution nvarchar(256) = N'N/D';
 DECLARE @Dashboard_HostRelease nvarchar(128) = N'N/D';
 
+/* V13: sys.dm_os_host_info existe a partir do SQL Server 2017. Nas versões anteriores
+   as mesmas colunas vêm de sys.dm_os_windows_info + @@VERSION. */
+RAISERROR(N'[etapa] 02 sistema operacional (dm_os_windows_info / host_info)', 0, 1) WITH NOWAIT;
+CREATE TABLE #V13_Host
+(
+    host_platform nvarchar(256) NULL, host_distribution nvarchar(256) NULL, host_release nvarchar(256) NULL,
+    host_service_pack_level nvarchar(256) NULL, host_sku int NULL, os_language_version int NULL
+);
+/* Leitura do ErrorLog (fallbacks das versões antigas) */
+CREATE TABLE #V13_ErrLog (LogDate datetime NULL, ProcessInfo nvarchar(128) NULL, LogText nvarchar(4000) NULL);
+DECLARE @V13_Sql nvarchar(max), @V13_Txt nvarchar(4000), @V13_Pos int, @V13_Fim int;
+/* V13.1: falha de xp_* ou DBCC dentro de INSERT...EXEC, mesmo tratada no TRY/CATCH, pode chegar ao cliente
+   (.ps1/SqlClient) como "A severe error occurred on the current command" e descartar o HTML (visto no 2014).
+   Por isso essas chamadas só rodam quando a conta tem permissão e o alvo existe (ErrorLog, database acessível). */
+DECLARE @V13_Sysadmin bit = CASE WHEN IS_SRVROLEMEMBER('sysadmin') = 1 THEN 1 ELSE 0 END;
+/* V13.4: no SQL 2014 o INSERT...EXEC de xp_readerrorlog deixava a sessão com erro pendente sem mensagem e o primeiro
+   resultset seguinte vinha como "A severe error occurred" (SSMS e PowerShell). Por padrão não lê o ErrorLog antes do 2016. */
+SET @LerErrorLog = ISNULL(@LerErrorLog, CASE WHEN @ProductMajorVersion >= 13 THEN 1 ELSE 0 END);
+DECLARE @V13_PodeLerLog bit = CASE WHEN @LerErrorLog = 1 AND (IS_SRVROLEMEMBER('sysadmin') = 1 OR IS_SRVROLEMEMBER('securityadmin') = 1) THEN 1 ELSE 0 END;
+RAISERROR(N'[etapa] lista de ErrorLogs (xp_enumerrorlogs)', 0, 1) WITH NOWAIT;
+CREATE TABLE #V13_Logs (Arquivo int NULL, Data nvarchar(100) NULL, Tamanho nvarchar(100) NULL);
+IF @V13_PodeLerLog = 1
+BEGIN
+    BEGIN TRY
+        INSERT INTO #V13_Logs EXEC master.sys.xp_enumerrorlogs;
+    END TRY
+    BEGIN CATCH
+        INSERT INTO #ColetaErros (Secao, Mensagem) VALUES (N'ErrorLog - lista de arquivos', ERROR_MESSAGE());
+    END CATCH;
+END;
+IF NOT EXISTS (SELECT 1 FROM #V13_Logs WHERE Arquivo = 0)
+    SET @V13_PodeLerLog = 0;
+BEGIN TRY
+    IF OBJECT_ID(N'sys.dm_os_host_info') IS NOT NULL
+        EXEC sys.sp_executesql N'INSERT INTO #V13_Host SELECT host_platform, host_distribution, host_release, host_service_pack_level, host_sku, os_language_version FROM sys.dm_os_host_info;';
+    ELSE
+    BEGIN
+        SET @V13_Txt = CONVERT(nvarchar(4000), @@VERSION);
+        SET @V13_Pos = CHARINDEX(N' on Windows', @V13_Txt);
+        IF @V13_Pos > 0
+        BEGIN
+            SET @V13_Fim = CHARINDEX(N' <', @V13_Txt, @V13_Pos);
+            IF @V13_Fim = 0 SET @V13_Fim = LEN(@V13_Txt) + 1;
+            SET @V13_Txt = LTRIM(RTRIM(SUBSTRING(@V13_Txt, @V13_Pos + 4, @V13_Fim - @V13_Pos - 4)));
+        END
+        ELSE
+            SET @V13_Txt = NULL;
+        EXEC sys.sp_executesql N'INSERT INTO #V13_Host
+            SELECT N''Windows'',
+                   CASE WHEN @d IS NOT NULL AND @d NOT LIKE N''Windows NT%'' THEN @d
+                        ELSE CASE windows_release WHEN N''6.0'' THEN N''Windows Server 2008'' WHEN N''6.1'' THEN N''Windows Server 2008 R2''
+                                                  WHEN N''6.2'' THEN N''Windows Server 2012'' WHEN N''6.3'' THEN N''Windows Server 2012 R2''
+                                                  WHEN N''10.0'' THEN N''Windows Server 2016 ou superior'' ELSE ISNULL(@d, N''Windows'') END END,
+                   windows_release, windows_service_pack_level, windows_sku, os_language_version
+            FROM sys.dm_os_windows_info;', N'@d nvarchar(256)', @d = @V13_Txt;
+    END;
+END TRY
+BEGIN CATCH
+    INSERT INTO #ColetaErros (Secao, Mensagem) VALUES (N'02 - Sistema operacional', ERROR_MESSAGE());
+END CATCH;
+
 SELECT
     @Dashboard_HostPlatform = COALESCE(host_platform, N'N/D'),
     @Dashboard_HostDistribution = COALESCE(host_distribution, N'N/D'),
     @Dashboard_HostRelease = COALESCE(host_release, N'N/D')
-FROM sys.dm_os_host_info;
+FROM #V13_Host;
 
 DECLARE @Dashboard_StatusAtencao int =
       CASE WHEN @Dashboard_AgUnhealthy > 0 THEN 1 ELSE 0 END
@@ -290,17 +460,77 @@ DECLARE @Dashboard_StatusCritico int =
     + CASE WHEN @Dashboard_SuspectPages > 0 THEN 1 ELSE 0 END;
 
 /* Indicadores adicionais para o relatório HTML */
+RAISERROR(N'[etapa] dm_os_sys_info (colunas 2016+)', 0, 1) WITH NOWAIT;
 DECLARE @K_Sockets int, @K_CoresPorSocket int, @K_Numa int, @K_StartTime datetime;
-SELECT @K_Sockets = socket_count, @K_CoresPorSocket = cores_per_socket,
-       @K_Numa = numa_node_count, @K_StartTime = sqlserver_start_time
-FROM sys.dm_os_sys_info;
+SELECT @K_StartTime = sqlserver_start_time FROM sys.dm_os_sys_info;
 
+/* V13: socket_count, cores_per_socket e numa_node_count (2016 SP2+), sql_memory_model_desc (2016 SP1+) e
+   softnuma_configuration_desc (2016+) não existem nas versões antigas: SQL dinâmico + alternativas. */
+DECLARE @V13_MemModel nvarchar(120), @V13_SoftNuma nvarchar(120);
+DECLARE @V13_SysCols TABLE (name sysname PRIMARY KEY);
+INSERT INTO @V13_SysCols (name) SELECT name FROM sys.all_columns WHERE object_id = OBJECT_ID(N'sys.dm_os_sys_info');
+BEGIN TRY
+    SET @V13_Sql = N'SELECT @s = ' + CASE WHEN EXISTS (SELECT 1 FROM @V13_SysCols WHERE name = N'socket_count') THEN N'socket_count' ELSE N'NULL' END
+                 + N', @c = ' + CASE WHEN EXISTS (SELECT 1 FROM @V13_SysCols WHERE name = N'cores_per_socket') THEN N'cores_per_socket' ELSE N'NULL' END
+                 + N', @n = ' + CASE WHEN EXISTS (SELECT 1 FROM @V13_SysCols WHERE name = N'numa_node_count') THEN N'numa_node_count' ELSE N'NULL' END
+                 + N', @m = ' + CASE WHEN EXISTS (SELECT 1 FROM @V13_SysCols WHERE name = N'sql_memory_model_desc') THEN N'sql_memory_model_desc' ELSE N'NULL' END
+                 + N', @f = ' + CASE WHEN EXISTS (SELECT 1 FROM @V13_SysCols WHERE name = N'softnuma_configuration_desc') THEN N'softnuma_configuration_desc' ELSE N'NULL' END
+                 + N' FROM sys.dm_os_sys_info;';
+    EXEC sys.sp_executesql @V13_Sql,
+         N'@s int OUTPUT, @c int OUTPUT, @n int OUTPUT, @m nvarchar(120) OUTPUT, @f nvarchar(120) OUTPUT',
+         @s = @K_Sockets OUTPUT, @c = @K_CoresPorSocket OUTPUT, @n = @K_Numa OUTPUT, @m = @V13_MemModel OUTPUT, @f = @V13_SoftNuma OUTPUT;
+END TRY
+BEGIN CATCH
+    INSERT INTO #ColetaErros (Secao, Mensagem) VALUES (N'02 - sys.dm_os_sys_info', ERROR_MESSAGE());
+END CATCH;
+
+IF @K_Numa IS NULL
+    SELECT @K_Numa = COUNT(*) FROM sys.dm_os_nodes WHERE node_state_desc NOT LIKE N'%DAC%';
+
+IF @V13_MemModel IS NULL
+    SELECT @V13_MemModel = CASE WHEN locked_page_allocations_kb > 0 THEN N'LOCK_PAGES' ELSE N'CONVENTIONAL' END
+    FROM sys.dm_os_process_memory;
+
+/* Sockets/cores nas versões antigas: mensagem de inicialização do ErrorLog
+   "SQL Server detected 2 sockets with 8 cores per socket ..." (1º número = sockets, 2º = cores por socket) */
+RAISERROR(N'[etapa] sockets/cores no ErrorLog (xp_readerrorlog)', 0, 1) WITH NOWAIT;
+IF @K_Sockets IS NULL AND @V13_PodeLerLog = 1
+BEGIN
+BEGIN TRY
+    DELETE FROM #V13_ErrLog;
+    INSERT INTO #V13_ErrLog EXEC master.dbo.xp_readerrorlog 0, 1, N'detected', N'socket';
+    IF NOT EXISTS (SELECT 1 FROM #V13_ErrLog)
+        INSERT INTO #V13_ErrLog EXEC master.dbo.xp_readerrorlog 0, 1, N'soquete';
+    SELECT TOP (1) @V13_Txt = LogText FROM #V13_ErrLog ORDER BY LogDate DESC;
+    SET @V13_Pos = PATINDEX(N'%[0-9]%', @V13_Txt);
+    IF @V13_Pos > 0
+    BEGIN
+        SET @V13_Txt = SUBSTRING(@V13_Txt, @V13_Pos, 4000) + N' ';
+        SET @V13_Fim = PATINDEX(N'%[^0-9]%', @V13_Txt);
+        SET @K_Sockets = TRY_CONVERT(int, LEFT(@V13_Txt, @V13_Fim - 1));
+        SET @V13_Txt = SUBSTRING(@V13_Txt, @V13_Fim, 4000);
+        SET @V13_Pos = PATINDEX(N'%[0-9]%', @V13_Txt);
+        IF @V13_Pos > 0
+        BEGIN
+            SET @V13_Txt = SUBSTRING(@V13_Txt, @V13_Pos, 4000) + N' ';
+            SET @V13_Fim = PATINDEX(N'%[^0-9]%', @V13_Txt);
+            SET @K_CoresPorSocket = TRY_CONVERT(int, LEFT(@V13_Txt, @V13_Fim - 1));
+        END;
+    END;
+END TRY
+BEGIN CATCH
+    INSERT INTO #ColetaErros (Secao, Mensagem) VALUES (N'02 - Sockets/cores (ErrorLog)', ERROR_MESSAGE());
+END CATCH;
+END;
+
+RAISERROR(N'[etapa] indicadores (jobs, log shipping)', 0, 1) WITH NOWAIT;
 DECLARE @K_MaxServerMemoryMB bigint =
     (SELECT CONVERT(bigint, value_in_use) FROM sys.configurations WHERE name = 'max server memory (MB)');
 DECLARE @K_DataGB decimal(18,2) =
     (SELECT SUM(CONVERT(bigint, size)) / 128.0 / 1024.0 FROM sys.master_files WHERE type = 0);
 DECLARE @K_LogGB decimal(18,2) =
     (SELECT SUM(CONVERT(bigint, size)) / 128.0 / 1024.0 FROM sys.master_files WHERE type = 1);
+RAISERROR(N'[etapa] indicadores - jobs com falha', 0, 1) WITH NOWAIT;
 DECLARE @K_JobsFalha int = 0;
 BEGIN TRY
     SELECT @K_JobsFalha = COUNT(*)
@@ -319,6 +549,7 @@ BEGIN CATCH
 END CATCH;
 
 
+RAISERROR(N'[etapa] indicadores - log shipping', 0, 1) WITH NOWAIT;
 /* V11: Log shipping (indicador da capa e da guia Alta Disponibilidade) */
 DECLARE @K_LSPrim int = 0, @K_LSSec int = 0, @K_LSMon int = 0;
 BEGIN TRY
@@ -337,6 +568,7 @@ BEGIN
    DASHBOARD EXECUTIVO - RESULTSET 01
    IDENTIFICAÇÃO | SISTEMA OPERACIONAL | TOPOLOGIA | RECURSOS | ASSESSMENT
 ============================================================================= */
+RAISERROR(N'[etapa] dashboard executivo', 0, 1) WITH NOWAIT;
 SELECT *
 INTO #Dashboard
 FROM
@@ -459,6 +691,7 @@ UNION ALL SELECT
     'Quantidade de critérios automáticos críticos.'
 ) AS D;
 
+RAISERROR(N'[etapa] dashboard - exibição', 0, 1) WITH NOWAIT;
 IF @SomenteHTML = 0
     SELECT ID, Categoria, Indicador, Valor, Status, Observacao
     FROM #Dashboard
@@ -476,6 +709,7 @@ END;
 
 IF @Modo IN (1,3)
 BEGIN
+RAISERROR(N'[etapa] checklist 01 - instância', 0, 1) WITH NOWAIT;
 /* ============================================================================
    TABELAS TEMPORÁRIAS CENTRAIS
 ============================================================================ */
@@ -529,6 +763,7 @@ UNION ALL
 SELECT N'01 - Instância', N'Uptime (dias)', CONVERT(nvarchar(30), DATEDIFF(day, @K_StartTime, GETDATE())), N'INFO',
        N'Dias desde o último início do serviço. DMVs cumulativas (waits, I/O, índices) refletem este período.';
 
+RAISERROR(N'[etapa] checklist 02 - hardware', 0, 1) WITH NOWAIT;
 /* ============================================================================
    02 - SO / HARDWARE / SERVIÇOS
 ============================================================================ */
@@ -539,8 +774,7 @@ UNION ALL
 SELECT '02 - Hardware', 'Memória física (GB)', CONVERT(varchar(30), CONVERT(decimal(18,2), physical_memory_kb/1024.0/1024.0)), 'INFO', 'Memória física reportada pelo SQL Server.'
 FROM sys.dm_os_sys_info
 UNION ALL
-SELECT '02 - Hardware', 'NUMA nodes', CONVERT(varchar(30), numa_node_count), 'INFO', 'Quantidade de nós NUMA.'
-FROM sys.dm_os_sys_info
+SELECT '02 - Hardware', 'NUMA nodes', CONVERT(varchar(30), @K_Numa), 'INFO', 'Quantidade de nós NUMA.'
 UNION ALL
 SELECT '02 - Hardware', 'Virtualização', ISNULL(virtual_machine_type_desc,'UNKNOWN'), 'INFO', 'Indicador de virtualização do SQL Server; deve ser validado com o SO/hipervisor.'
 FROM sys.dm_os_sys_info
@@ -548,18 +782,42 @@ UNION ALL
 SELECT '02 - Hardware', 'SQL Server Start Time', CONVERT(varchar(30), sqlserver_start_time, 120), 'INFO', 'Último início do serviço SQL Server.'
 FROM sys.dm_os_sys_info
 UNION ALL
-SELECT N'02 - Hardware', N'Lock Pages in Memory', CASE WHEN sql_memory_model_desc = 'CONVENTIONAL' THEN N'NÃO' ELSE N'SIM (' + sql_memory_model_desc + N')' END,
-       N'INFO', N'Modelo de memória do SQL Server. Avaliar LPIM em servidores dedicados com max server memory configurado.'
-FROM sys.dm_os_sys_info;
+SELECT N'02 - Hardware', N'Lock Pages in Memory', CASE WHEN @V13_MemModel = N'CONVENTIONAL' THEN N'NÃO' ELSE N'SIM (' + @V13_MemModel + N')' END,
+       N'INFO', N'Modelo de memória do SQL Server. Avaliar LPIM em servidores dedicados com max server memory configurado.';
 
+RAISERROR(N'[etapa] Instant File Initialization', 0, 1) WITH NOWAIT;
+/* V13: a coluna instant_file_initialization_enabled existe a partir do 2016 SP1; antes, usa o ErrorLog
+   ("Database Instant File Initialization: enabled/disabled", gravado na inicialização a partir do 2014 SP2/2012 SP4). */
+DECLARE @V13_IFI nvarchar(1);
 BEGIN TRY
-    INSERT INTO #AssessmentSummary (Categoria, Indicador, Valor, Status, Observacao)
-    SELECT TOP (1) N'02 - Hardware', N'Instant File Initialization',
-           CASE WHEN instant_file_initialization_enabled = 'Y' THEN N'SIM' ELSE N'NÃO' END,
-           CASE WHEN instant_file_initialization_enabled = 'Y' THEN N'OK' ELSE N'ATENÇÃO' END,
-           N'Sem IFI, crescimentos e restores de arquivos de dados são mais lentos (conta de serviço sem "Perform Volume Maintenance Tasks").'
+    IF EXISTS (SELECT 1 FROM sys.all_columns WHERE object_id = OBJECT_ID(N'sys.dm_server_services') AND name = N'instant_file_initialization_enabled')
+        EXEC sys.sp_executesql N'INSERT INTO #AssessmentSummary (Categoria, Indicador, Valor, Status, Observacao)
+    SELECT TOP (1) N''02 - Hardware'', N''Instant File Initialization'',
+           CASE WHEN instant_file_initialization_enabled = ''Y'' THEN N''SIM'' ELSE N''NÃO'' END,
+           CASE WHEN instant_file_initialization_enabled = ''Y'' THEN N''OK'' ELSE N''ATENÇÃO'' END,
+           N''Sem IFI, crescimentos e restores de arquivos de dados são mais lentos (conta de serviço sem "Perform Volume Maintenance Tasks").''
     FROM sys.dm_server_services
-    WHERE servicename LIKE N'SQL Server (%';
+    WHERE servicename LIKE N''SQL Server (%'';';
+    ELSE
+    BEGIN
+        BEGIN TRY
+            DELETE FROM #V13_ErrLog;
+            IF @V13_PodeLerLog = 1
+                INSERT INTO #V13_ErrLog EXEC master.dbo.xp_readerrorlog 0, 1, N'Instant File Initialization';
+            SELECT TOP (1) @V13_IFI = CASE WHEN LogText LIKE N'%: enabled%' THEN N'Y' WHEN LogText LIKE N'%: disabled%' THEN N'N' END
+            FROM #V13_ErrLog ORDER BY LogDate DESC;
+        END TRY
+        BEGIN CATCH
+            SET @V13_IFI = NULL;
+        END CATCH;
+        INSERT INTO #AssessmentSummary (Categoria, Indicador, Valor, Status, Observacao)
+        SELECT N'02 - Hardware', N'Instant File Initialization',
+               CASE @V13_IFI WHEN N'Y' THEN N'SIM' WHEN N'N' THEN N'NÃO' ELSE N'N/D' END,
+               CASE @V13_IFI WHEN N'Y' THEN N'OK' WHEN N'N' THEN N'ATENÇÃO' ELSE N'INFO' END,
+               CASE WHEN @V13_IFI IS NULL
+                    THEN N'Não foi possível determinar nesta versão (sem a coluna instant_file_initialization_enabled e sem a mensagem no ErrorLog atual). Verificar se a conta de serviço tem "Perform Volume Maintenance Tasks".'
+                    ELSE N'Sem IFI, crescimentos e restores de arquivos de dados são mais lentos (conta de serviço sem "Perform Volume Maintenance Tasks"). Fonte: ErrorLog.' END;
+    END;
 END TRY
 BEGIN CATCH
     INSERT INTO #ColetaErros (Secao, Mensagem) VALUES (N'02 - Instant File Initialization', ERROR_MESSAGE());
@@ -567,13 +825,13 @@ END CATCH;
 
 INSERT INTO #AssessmentSummary (Categoria, Indicador, Valor, Status, Observacao)
 SELECT '02 - SO', 'Plataforma', CONCAT(host_platform, ' / ', ISNULL(host_distribution,'')), 'INFO', 'Informação reportada pelo SQL Server.'
-FROM sys.dm_os_host_info
+FROM #V13_Host
 UNION ALL
 SELECT '02 - SO', 'Release', ISNULL(host_release,'N/D'), 'INFO', 'Release do sistema operacional.'
-FROM sys.dm_os_host_info
+FROM #V13_Host
 UNION ALL
 SELECT '02 - SO', 'Idioma', CONVERT(varchar(30), os_language_version), 'INFO', 'Idioma do SO.'
-FROM sys.dm_os_host_info;
+FROM #V13_Host;
 
 /* ============================================================================
    03 - CLUSTER / FCI
@@ -626,13 +884,18 @@ BEGIN
         DECLARE @V12_QtdAGs int = (SELECT COUNT(*) FROM sys.availability_groups);
         DECLARE @V12_ForaAG int, @V12_ForaAGSimple int, @V12_ForaAGLista nvarchar(max);
         SELECT @V12_ForaAG = COUNT(*),
-               @V12_ForaAGSimple = ISNULL(SUM(CASE WHEN d.recovery_model_desc = N'SIMPLE' THEN 1 ELSE 0 END), 0),
-               @V12_ForaAGLista = STRING_AGG(CONVERT(nvarchar(max), d.name + N' (' + d.recovery_model_desc + N')') COLLATE DATABASE_DEFAULT, N', ')
-                                  WITHIN GROUP (ORDER BY d.name)
+               @V12_ForaAGSimple = ISNULL(SUM(CASE WHEN d.recovery_model_desc = N'SIMPLE' THEN 1 ELSE 0 END), 0)
         FROM sys.databases d
         WHERE d.database_id > 4
           AND d.replica_id IS NULL
           AND d.source_database_id IS NULL;   /* ignora snapshots */
+        SET @V12_ForaAGLista = STUFF((SELECT N', ' + CONVERT(nvarchar(max), d.name + N' (' + d.recovery_model_desc + N')') COLLATE DATABASE_DEFAULT
+                                      FROM sys.databases d
+                                      WHERE d.database_id > 4
+                                        AND d.replica_id IS NULL
+                                        AND d.source_database_id IS NULL
+                                      ORDER BY d.name
+                                      FOR XML PATH(''), TYPE).value('.', 'nvarchar(max)'), 1, 2, N'');
 
         INSERT INTO #AssessmentSummary (Categoria, Indicador, Valor, Status, Observacao)
         SELECT '04 - Always On', 'Databases de usuário fora de AG', CONVERT(varchar(30), @V12_ForaAG),
@@ -818,13 +1081,49 @@ WHERE d.database_id > 4
         AND b.backup_finish_date >= DATEADD(day,-7,GETDATE())
   );
 
+/* V13: DATABASEPROPERTYEX(LastGoodCheckDbTime) existe a partir do 2016 SP2 (antes retorna NULL).
+   Nas versões antigas o último CHECKDB com sucesso vem do DBCC DBINFO (dbi_dbccLastKnownGood). */
+RAISERROR(N'[etapa] último CHECKDB (DBCC DBINFO no 2014)', 0, 1) WITH NOWAIT;
+CREATE TABLE #V13_CheckDB (database_id int NOT NULL, LastGood datetime NULL);
+IF DATABASEPROPERTYEX(N'master', 'LastGoodCheckDbTime') IS NOT NULL
+    INSERT INTO #V13_CheckDB (database_id, LastGood)
+    SELECT database_id, CONVERT(datetime, DATABASEPROPERTYEX(name, 'LastGoodCheckDbTime')) FROM sys.databases;
+ELSE
+BEGIN
+    CREATE TABLE #V13_DbInfo (ParentObject nvarchar(255) NULL, [Object] nvarchar(255) NULL, Field nvarchar(255) NULL, [VALUE] nvarchar(255) NULL);
+    DECLARE @V13_CkDb sysname, @V13_CkId int;
+    DECLARE curV13Ck CURSOR LOCAL FAST_FORWARD FOR
+        SELECT name, database_id FROM sys.databases WHERE @UsarDBCC = 1 AND state_desc = 'ONLINE' AND HAS_DBACCESS(name) = 1 AND source_database_id IS NULL AND user_access_desc = 'MULTI_USER'
+              AND (replica_id IS NULL OR EXISTS (SELECT 1 FROM sys.dm_hadr_availability_replica_states ars
+                                                 WHERE ars.replica_id = sys.databases.replica_id AND ars.is_local = 1 AND ars.role_desc = 'PRIMARY'))
+        ORDER BY name;
+    OPEN curV13Ck;
+    FETCH NEXT FROM curV13Ck INTO @V13_CkDb, @V13_CkId;
+    WHILE @@FETCH_STATUS = 0
+    BEGIN
+        BEGIN TRY
+            DELETE FROM #V13_DbInfo;
+            SET @V13_Sql = N'USE ' + QUOTENAME(@V13_CkDb) + N'; DBCC DBINFO WITH TABLERESULTS, NO_INFOMSGS;';
+            INSERT INTO #V13_DbInfo EXEC (@V13_Sql);
+            INSERT INTO #V13_CheckDB (database_id, LastGood)
+            SELECT @V13_CkId, MAX(TRY_CONVERT(datetime, [VALUE])) FROM #V13_DbInfo WHERE Field = N'dbi_dbccLastKnownGood';
+        END TRY
+        BEGIN CATCH
+            INSERT INTO #ColetaErros (Secao, Mensagem) VALUES (N'10 - Último CHECKDB (' + @V13_CkDb + N')', ERROR_MESSAGE());
+        END CATCH;
+        FETCH NEXT FROM curV13Ck INTO @V13_CkDb, @V13_CkId;
+    END;
+    CLOSE curV13Ck;
+    DEALLOCATE curV13Ck;
+END;
+
 /* V9 - último CHECKDB com sucesso (1900-01-01 = nunca executado) */
 INSERT INTO #AssessmentSummary (Categoria, Indicador, Valor, Status, Observacao)
 SELECT N'10 - Backups', N'DBs sem CHECKDB com sucesso nos últimos 7 dias', CONVERT(nvarchar(30), COUNT(*)),
        CASE WHEN COUNT(*) > 0 THEN N'ATENÇÃO' ELSE N'OK' END,
-       N'Baseado em DATABASEPROPERTYEX(LastGoodCheckDbTime). Integridade física/lógica sem verificação recente.'
+       N'Baseado em DATABASEPROPERTYEX(LastGoodCheckDbTime) (no 2014 e anteriores, DBCC DBINFO). Integridade física/lógica sem verificação recente.'
 FROM sys.databases d
-CROSS APPLY (SELECT CONVERT(datetime, DATABASEPROPERTYEX(d.name, 'LastGoodCheckDbTime')) AS LastGood) c
+CROSS APPLY (SELECT MAX(k.LastGood) AS LastGood FROM #V13_CheckDB k WHERE k.database_id = d.database_id) c
 WHERE d.database_id <> 2
   AND d.state_desc = 'ONLINE'
   AND c.LastGood IS NOT NULL
@@ -996,10 +1295,15 @@ FROM #LogSpace
 WHERE LogSpaceUsedPct > 80;
 
 BEGIN TRY
-    SELECT d.name AS DatabaseName,
-           li.file_id,
-           li.VLFCount
+    SELECT CONVERT(sysname, NULL) AS DatabaseName, CONVERT(int, NULL) AS file_id, CONVERT(int, NULL) AS VLFCount
     INTO #D17_VLF
+    WHERE 1 = 0;
+
+    RAISERROR(N'[etapa] VLFs (DBCC LOGINFO no 2014)', 0, 1) WITH NOWAIT;
+    /* V13: sys.dm_db_log_info existe a partir do 2016 SP2; antes, DBCC LOGINFO por database */
+    IF OBJECT_ID(N'sys.dm_db_log_info') IS NOT NULL
+        EXEC sys.sp_executesql N'INSERT INTO #D17_VLF (DatabaseName, file_id, VLFCount)
+    SELECT d.name, li.file_id, li.VLFCount
     FROM sys.databases d
     CROSS APPLY
     (
@@ -1007,7 +1311,36 @@ BEGIN TRY
         FROM sys.dm_db_log_info(d.database_id)
         GROUP BY file_id
     ) li
-    WHERE d.state_desc = 'ONLINE' AND HAS_DBACCESS(d.name) = 1;
+    WHERE d.state_desc = ''ONLINE'' AND HAS_DBACCESS(d.name) = 1;';
+    ELSE
+    BEGIN
+        CREATE TABLE #V13_LogInfo (RecoveryUnitId int NULL, FileId int NULL, FileSize bigint NULL, StartOffset bigint NULL,
+                                   FSeqNo bigint NULL, [Status] int NULL, Parity int NULL, CreateLSN numeric(38,0) NULL);
+        DECLARE @V13_LogDb sysname;
+        DECLARE curV13Log CURSOR LOCAL FAST_FORWARD FOR
+            SELECT name FROM sys.databases WHERE @UsarDBCC = 1 AND state_desc = 'ONLINE' AND HAS_DBACCESS(name) = 1 AND source_database_id IS NULL AND user_access_desc = 'MULTI_USER'
+              AND (replica_id IS NULL OR EXISTS (SELECT 1 FROM sys.dm_hadr_availability_replica_states ars
+                                                 WHERE ars.replica_id = sys.databases.replica_id AND ars.is_local = 1 AND ars.role_desc = 'PRIMARY'))
+            ORDER BY name;
+        OPEN curV13Log;
+        FETCH NEXT FROM curV13Log INTO @V13_LogDb;
+        WHILE @@FETCH_STATUS = 0
+        BEGIN
+            BEGIN TRY
+                DELETE FROM #V13_LogInfo;
+                SET @V13_Sql = N'USE ' + QUOTENAME(@V13_LogDb) + N'; DBCC LOGINFO WITH NO_INFOMSGS;';
+                INSERT INTO #V13_LogInfo EXEC (@V13_Sql);
+                INSERT INTO #D17_VLF (DatabaseName, file_id, VLFCount)
+                SELECT @V13_LogDb, FileId, COUNT(*) FROM #V13_LogInfo GROUP BY FileId;
+            END TRY
+            BEGIN CATCH
+                INSERT INTO #ColetaErros (Secao, Mensagem) VALUES (N'17 - VLF (' + @V13_LogDb + N')', ERROR_MESSAGE());
+            END CATCH;
+            FETCH NEXT FROM curV13Log INTO @V13_LogDb;
+        END;
+        CLOSE curV13Log;
+        DEALLOCATE curV13Log;
+    END;
 
     INSERT INTO #AssessmentSummary (Categoria, Indicador, Valor, Status, Observacao)
     SELECT N'17 - Log', N'Arquivos de log com mais de 1.000 VLFs', CONVERT(nvarchar(30), COUNT(*)),
@@ -1131,6 +1464,7 @@ BEGIN CATCH
     INSERT INTO #ColetaErros (Secao, Mensagem) VALUES (N'19 - Política de senha', ERROR_MESSAGE());
 END CATCH;
 
+RAISERROR(N'[etapa] objetos e fragmentação', 0, 1) WITH NOWAIT;
 /* ---------- 20 - Objetos e fragmentação (loop por database) ---------- */
 CREATE TABLE #D20_Objetos (
     ObjDatabase sysname, ObjTabelas int, ObjViews int, ObjProcedures int, ObjFunctions int,
@@ -1602,9 +1936,10 @@ BEGIN
         LEFT JOIN #V11_LSJob bj ON bj.job_id = pd.backup_job_id
         OUTER APPLY (SELECT CASE WHEN pd.last_backup_date IS NULL OR mp.last_backup_date > pd.last_backup_date
                                  THEN mp.last_backup_date ELSE pd.last_backup_date END AS UltimoBackup) ub
-        OUTER APPLY (SELECT STRING_AGG(CONVERT(nvarchar(max), ps.secondary_server + N'.' + ps.secondary_database), N', ') AS Lista
-                     FROM msdb.dbo.log_shipping_primary_secondaries ps
-                     WHERE ps.primary_id = pd.primary_id) sec;
+        OUTER APPLY (SELECT STUFF((SELECT N', ' + CONVERT(nvarchar(max), ps.secondary_server + N'.' + ps.secondary_database)
+                                   FROM msdb.dbo.log_shipping_primary_secondaries ps
+                                   WHERE ps.primary_id = pd.primary_id
+                                   FOR XML PATH(''), TYPE).value('.', 'nvarchar(max)'), 1, 2, N'') AS Lista) sec;
     END TRY
     BEGIN CATCH
         INSERT INTO #ColetaErros (Secao, Mensagem) VALUES (N'25 - Log shipping (primário)', ERROR_MESSAGE());
@@ -1842,19 +2177,20 @@ END CATCH;
 
 /* DETALHAMENTO 02 - HARDWARE / SO / SERVIÇOS */
 BEGIN TRY
+    /* V13: colunas 2016+ vêm das variáveis lidas por SQL dinâmico no início (com alternativas nas versões antigas) */
     SELECT cpu_count AS LogicalCPUCount,
            scheduler_count,
-           socket_count,
-           cores_per_socket,
-           numa_node_count,
+           @K_Sockets AS socket_count,
+           @K_CoresPorSocket AS cores_per_socket,
+           @K_Numa AS numa_node_count,
            physical_memory_kb/1024 AS PhysicalMemoryMB,
            max_workers_count,
            affinity_type_desc,
            sqlserver_start_time,
            DATEDIFF(hour,sqlserver_start_time,GETDATE()) AS UptimeHours,
            virtual_machine_type_desc,
-           softnuma_configuration_desc,
-           sql_memory_model_desc
+           @V13_SoftNuma AS softnuma_configuration_desc,
+           @V13_MemModel AS sql_memory_model_desc
     INTO #D02_Hardware
     FROM sys.dm_os_sys_info;
     INSERT INTO #Secoes (Grupo, Titulo, Tabela, OrdenarPor, Descricao)
@@ -1868,9 +2204,10 @@ BEGIN TRY
     SELECT host_platform, host_distribution, host_release, host_service_pack_level,
            host_sku, os_language_version
     INTO #D02_HostInfo
-    FROM sys.dm_os_host_info;
+    FROM #V13_Host;
     INSERT INTO #Secoes (Grupo, Titulo, Tabela, OrdenarPor, Descricao)
-    VALUES (N'02', N'Sistema operacional', N'#D02_HostInfo', N'host_platform', N'sys.dm_os_host_info.');
+    VALUES (N'02', N'Sistema operacional', N'#D02_HostInfo', N'host_platform',
+            CASE WHEN OBJECT_ID(N'sys.dm_os_host_info') IS NOT NULL THEN N'sys.dm_os_host_info.' ELSE N'sys.dm_os_windows_info e @@VERSION (SQL Server anterior ao 2017).' END);
 END TRY
 BEGIN CATCH
     INSERT INTO #ColetaErros (Secao, Mensagem) VALUES (N'02 - Sistema operacional', ERROR_MESSAGE());
@@ -1879,9 +2216,15 @@ END CATCH;
 BEGIN TRY
     SELECT servicename, process_id, startup_type_desc, status_desc,
            last_startup_time, service_account, is_clustered, cluster_nodename,
-           filename, instant_file_initialization_enabled
+           filename, CONVERT(nvarchar(1), NULL) AS instant_file_initialization_enabled
     INTO #D02_Servicos
     FROM sys.dm_server_services;
+    /* V13: instant_file_initialization_enabled existe a partir do 2016 SP1; antes, valor do ErrorLog (linha do SQL Server) */
+    IF EXISTS (SELECT 1 FROM sys.all_columns WHERE object_id = OBJECT_ID(N'sys.dm_server_services') AND name = N'instant_file_initialization_enabled')
+        EXEC sys.sp_executesql N'UPDATE t SET instant_file_initialization_enabled = s.instant_file_initialization_enabled
+            FROM #D02_Servicos t JOIN sys.dm_server_services s ON s.servicename COLLATE DATABASE_DEFAULT = t.servicename COLLATE DATABASE_DEFAULT;';
+    ELSE
+        UPDATE #D02_Servicos SET instant_file_initialization_enabled = @V13_IFI WHERE servicename LIKE N'SQL Server (%';
     INSERT INTO #Secoes (Grupo, Titulo, Tabela, OrdenarPor, Descricao, ColunasLargas)
     VALUES (N'02', N'Serviços do SQL Server', N'#D02_Servicos', N'servicename', N'Contas de serviço, tipo de inicialização e Instant File Initialization.', N'filename');
 END TRY
@@ -1897,9 +2240,18 @@ BEGIN
         INSERT INTO #Secoes (Grupo, Titulo, Tabela, OrdenarPor, Descricao)
         VALUES (N'03', N'Nós do cluster (FCI)', N'#D03_ClusterNodes', N'NodeName', N'sys.dm_os_cluster_nodes.');
 
-        SELECT * INTO #D03_ClusterProps FROM sys.dm_os_cluster_properties;
-        INSERT INTO #Secoes (Grupo, Titulo, Tabela, OrdenarPor, Descricao)
-        VALUES (N'03', N'Propriedades do cluster (FCI)', N'#D03_ClusterProps', N'VerboseLogging', N'sys.dm_os_cluster_properties.');
+        /* V13: sys.dm_os_cluster_properties não existe em todas as versões; leitura por SQL dinâmico */
+        IF OBJECT_ID(N'sys.dm_os_cluster_properties') IS NOT NULL
+        BEGIN
+            SELECT CONVERT(bigint, NULL) AS VerboseLogging, CONVERT(bigint, NULL) AS SqlDumperDumpFlags,
+                   CONVERT(nvarchar(max), NULL) AS SqlDumperDumpPath, CONVERT(bigint, NULL) AS SqlDumperDumpTimeOut,
+                   CONVERT(bigint, NULL) AS FailureConditionLevel, CONVERT(bigint, NULL) AS HealthCheckTimeout
+            INTO #D03_ClusterProps
+            WHERE 1 = 0;
+            EXEC sys.sp_executesql N'INSERT INTO #D03_ClusterProps SELECT VerboseLogging, SqlDumperDumpFlags, SqlDumperDumpPath, SqlDumperDumpTimeOut, FailureConditionLevel, HealthCheckTimeout FROM sys.dm_os_cluster_properties;';
+            INSERT INTO #Secoes (Grupo, Titulo, Tabela, OrdenarPor, Descricao)
+            VALUES (N'03', N'Propriedades do cluster (FCI)', N'#D03_ClusterProps', N'VerboseLogging', N'sys.dm_os_cluster_properties.');
+        END;
     END TRY
     BEGIN CATCH
         INSERT INTO #ColetaErros (Secao, Mensagem) VALUES (N'03 - Cluster / FCI', ERROR_MESSAGE());
@@ -1919,13 +2271,25 @@ BEGIN
                ag.group_id,
                ag.failure_condition_level,
                ag.health_check_timeout,
-               ag.db_failover,
-               ag.dtc_support,
-               ag.basic_features,
-               ag.cluster_type_desc,
-               ag.required_synchronized_secondaries_to_commit
+               CONVERT(bit, NULL) AS db_failover,
+               CONVERT(bit, NULL) AS dtc_support,
+               CONVERT(bit, NULL) AS basic_features,
+               CONVERT(nvarchar(60), NULL) AS cluster_type_desc,
+               CONVERT(int, NULL) AS required_synchronized_secondaries_to_commit
         INTO #D04_AGs
         FROM sys.availability_groups ag;
+        /* V13: db_failover, dtc_support e basic_features (2016+), cluster_type_desc e
+           required_synchronized_secondaries_to_commit (2017+): preenchidas só quando existem */
+        SET @V13_Sql = N'';
+        SELECT @V13_Sql = @V13_Sql + CASE WHEN @V13_Sql = N'' THEN N'' ELSE N', ' END + QUOTENAME(c.name) + N' = ag.' + QUOTENAME(c.name)
+        FROM sys.all_columns c
+        WHERE c.object_id = OBJECT_ID(N'sys.availability_groups')
+          AND c.name IN (N'db_failover', N'dtc_support', N'basic_features', N'cluster_type_desc', N'required_synchronized_secondaries_to_commit');
+        IF @V13_Sql <> N''
+        BEGIN
+            SET @V13_Sql = N'UPDATE t SET ' + @V13_Sql + N' FROM #D04_AGs t JOIN sys.availability_groups ag ON ag.group_id = t.group_id;';
+            EXEC sys.sp_executesql @V13_Sql;
+        END;
         INSERT INTO #Secoes (Grupo, Titulo, Tabela, OrdenarPor, Descricao)
         VALUES (N'04', N'Availability Groups', N'#D04_AGs', N'AGName', N'Configuração de cada AG.');
 
@@ -1934,7 +2298,7 @@ BEGIN
                ar.endpoint_url,
                ar.availability_mode_desc,
                ar.failover_mode_desc,
-               ar.seeding_mode_desc,
+               CONVERT(nvarchar(60), NULL) AS seeding_mode_desc,
                ar.session_timeout,
                ar.primary_role_allow_connections_desc,
                ar.secondary_role_allow_connections_desc,
@@ -1949,6 +2313,13 @@ BEGIN
         JOIN sys.availability_groups ag ON ag.group_id=ar.group_id
         LEFT JOIN sys.dm_hadr_availability_replica_states ars
           ON ars.group_id=ar.group_id AND ars.replica_id=ar.replica_id;
+        /* V13: seeding_mode_desc existe a partir do 2016 */
+        IF EXISTS (SELECT 1 FROM sys.all_columns WHERE object_id = OBJECT_ID(N'sys.availability_replicas') AND name = N'seeding_mode_desc')
+            EXEC sys.sp_executesql N'UPDATE t SET seeding_mode_desc = ar.seeding_mode_desc
+                FROM #D04_Replicas t
+                JOIN sys.availability_groups ag ON ag.name COLLATE DATABASE_DEFAULT = t.AGName COLLATE DATABASE_DEFAULT
+                JOIN sys.availability_replicas ar ON ar.group_id = ag.group_id
+                 AND ar.replica_server_name COLLATE DATABASE_DEFAULT = t.replica_server_name COLLATE DATABASE_DEFAULT;';
         INSERT INTO #Secoes (Grupo, Titulo, Tabela, OrdenarPor, Descricao)
         VALUES (N'04', N'Réplicas dos AGs', N'#D04_Replicas', N'AGName, replica_server_name', N'Modo de disponibilidade, failover, seeding e saúde de cada réplica.');
 
@@ -2113,7 +2484,7 @@ BEGIN TRY
            d.is_read_committed_snapshot_on,
            d.is_cdc_enabled,
            d.is_encrypted,
-           d.is_query_store_on,
+           CONVERT(bit, NULL) AS is_query_store_on,
            d.log_reuse_wait_desc,
            CONVERT(decimal(18,2), SUM(CASE WHEN mf.type=0 THEN CONVERT(bigint, mf.size) ELSE 0 END)/128.0) AS DataSizeMB,
            CONVERT(decimal(18,2), SUM(CASE WHEN mf.type=1 THEN CONVERT(bigint, mf.size) ELSE 0 END)/128.0) AS LogSizeMB,
@@ -2128,7 +2499,10 @@ BEGIN TRY
              d.is_auto_update_stats_on,d.is_auto_update_stats_async_on,
              d.is_parameterization_forced,d.snapshot_isolation_state_desc,
              d.is_read_committed_snapshot_on,d.is_cdc_enabled,d.is_encrypted,
-             d.is_query_store_on,d.log_reuse_wait_desc;
+             d.log_reuse_wait_desc;
+    /* V13: is_query_store_on existe a partir do 2016 */
+    IF EXISTS (SELECT 1 FROM sys.all_columns WHERE object_id = OBJECT_ID(N'sys.databases') AND name = N'is_query_store_on')
+        EXEC sys.sp_executesql N'UPDATE t SET is_query_store_on = d.is_query_store_on FROM #D07_Databases t JOIN sys.databases d ON d.database_id = t.database_id;';
     INSERT INTO #Secoes (Grupo, Titulo, Tabela, OrdenarPor, Descricao)
     VALUES (N'07', N'Databases', N'#D07_Databases', N'database_id', N'Estado, recovery model, compatibilidade, opções e tamanho de cada database.');
 END TRY
@@ -2181,13 +2555,30 @@ BEGIN CATCH
 END CATCH;
 
 BEGIN TRY
-    SELECT fixed_drive_path,
-           drive_type_desc,
-           CONVERT(decimal(18,2), free_space_in_bytes/1073741824.0) AS AvailableGB
+    SELECT CONVERT(nvarchar(512), NULL) AS fixed_drive_path,
+           CONVERT(nvarchar(256), NULL) AS drive_type_desc,
+           CONVERT(decimal(18,2), NULL) AS AvailableGB
     INTO #D08_Drives
-    FROM sys.dm_os_enumerate_fixed_drives;
+    WHERE 1 = 0;
+    RAISERROR(N'[etapa] unidades (xp_fixeddrives no 2014)', 0, 1) WITH NOWAIT;
+    /* V13: sys.dm_os_enumerate_fixed_drives existe a partir do 2017; antes, xp_fixeddrives */
+    IF OBJECT_ID(N'sys.dm_os_enumerate_fixed_drives') IS NOT NULL
+        EXEC sys.sp_executesql N'INSERT INTO #D08_Drives (fixed_drive_path, drive_type_desc, AvailableGB)
+            SELECT fixed_drive_path, drive_type_desc, CONVERT(decimal(18,2), free_space_in_bytes/1073741824.0)
+            FROM sys.dm_os_enumerate_fixed_drives;';
+    ELSE
+    BEGIN
+        CREATE TABLE #V13_FixedDrives (drive nvarchar(10) NULL, MBfree bigint NULL);
+        IF @V13_Sysadmin = 1
+            INSERT INTO #V13_FixedDrives EXEC master.dbo.xp_fixeddrives;
+        ELSE
+            INSERT INTO #ColetaErros (Secao, Mensagem) VALUES (N'08 - Unidades fixas', N'xp_fixeddrives exige sysadmin.');
+        INSERT INTO #D08_Drives (fixed_drive_path, drive_type_desc, AvailableGB)
+        SELECT drive + N':\', N'DRIVE_FIXED', CONVERT(decimal(18,2), MBfree / 1024.0) FROM #V13_FixedDrives;
+    END;
     INSERT INTO #Secoes (Grupo, Titulo, Tabela, OrdenarPor, Descricao)
-    VALUES (N'08', N'Unidades fixas do servidor', N'#D08_Drives', N'fixed_drive_path', N'sys.dm_os_enumerate_fixed_drives (Windows).');
+    VALUES (N'08', N'Unidades fixas do servidor', N'#D08_Drives', N'fixed_drive_path',
+            CASE WHEN OBJECT_ID(N'sys.dm_os_enumerate_fixed_drives') IS NOT NULL THEN N'sys.dm_os_enumerate_fixed_drives (Windows).' ELSE N'xp_fixeddrives (SQL Server anterior ao 2017).' END);
 END TRY
 BEGIN CATCH
     INSERT INTO #ColetaErros (Secao, Mensagem) VALUES (N'08 - Unidades fixas', ERROR_MESSAGE());
@@ -2213,13 +2604,27 @@ BEGIN CATCH
 END CATCH;
 
 BEGIN TRY
-    SELECT DB_NAME(database_id) AS DatabaseName,
-           reserved_page_count,
-           CONVERT(decimal(18,2), reserved_space_kb/1024.0) AS ReservedSpaceMB
+    SELECT CONVERT(nvarchar(128), NULL) AS DatabaseName,
+           CONVERT(bigint, NULL) AS reserved_page_count,
+           CONVERT(decimal(18,2), NULL) AS ReservedSpaceMB
     INTO #D09_VersionStore
-    FROM sys.dm_tran_version_store_space_usage;
+    WHERE 1 = 0;
+    RAISERROR(N'[etapa] version store', 0, 1) WITH NOWAIT;
+    /* V13: sys.dm_tran_version_store_space_usage não existe no 2014 e anteriores; mostra o total do version store */
+    IF OBJECT_ID(N'sys.dm_tran_version_store_space_usage') IS NOT NULL
+        EXEC sys.sp_executesql N'INSERT INTO #D09_VersionStore (DatabaseName, reserved_page_count, ReservedSpaceMB)
+            SELECT DB_NAME(database_id), reserved_page_count, CONVERT(decimal(18,2), reserved_space_kb/1024.0)
+            FROM sys.dm_tran_version_store_space_usage;';
+    ELSE
+        INSERT INTO #D09_VersionStore (DatabaseName, reserved_page_count, ReservedSpaceMB)
+        SELECT N'(total - todas as databases)', SUM(version_store_reserved_page_count),
+               CONVERT(decimal(18,2), SUM(version_store_reserved_page_count) / 128.0)
+        FROM tempdb.sys.dm_db_file_space_usage;
     INSERT INTO #Secoes (Grupo, Titulo, Tabela, OrdenarPor, Descricao)
-    VALUES (N'09', N'TempDB - version store por database', N'#D09_VersionStore', N'ReservedSpaceMB DESC', N'Espaço de version store (RCSI/SI, AG legível, triggers, online index).');
+    VALUES (N'09', N'TempDB - version store por database', N'#D09_VersionStore', N'ReservedSpaceMB DESC',
+            CASE WHEN OBJECT_ID(N'sys.dm_tran_version_store_space_usage') IS NOT NULL
+                 THEN N'Espaço de version store (RCSI/SI, AG legível, triggers, online index).'
+                 ELSE N'Espaço de version store (RCSI/SI, AG legível, triggers, online index). Nesta versão do SQL Server só há o total do TempDB, sem divisão por database.' END);
 END TRY
 BEGIN CATCH
     INSERT INTO #ColetaErros (Secao, Mensagem) VALUES (N'09 - Version store', ERROR_MESSAGE());
@@ -2233,13 +2638,13 @@ BEGIN TRY
            MAX(CASE WHEN b.type='D' THEN b.backup_finish_date END) AS LastFullBackup,
            MAX(CASE WHEN b.type='I' THEN b.backup_finish_date END) AS LastDifferentialBackup,
            MAX(CASE WHEN b.type='L' THEN b.backup_finish_date END) AS LastLogBackup,
-           CONVERT(datetime, DATABASEPROPERTYEX(d.name,'LastGoodCheckDbTime')) AS LastGoodCheckDB
+           (SELECT MAX(k.LastGood) FROM #V13_CheckDB k WHERE k.database_id = d.database_id) AS LastGoodCheckDB
     INTO #D10_Backups
     FROM sys.databases d
     LEFT JOIN msdb.dbo.backupset b
       ON b.database_name=d.name
      AND b.backup_finish_date >= DATEADD(day,-30,GETDATE())
-    GROUP BY d.name,d.recovery_model_desc,d.state_desc;
+    GROUP BY d.name,d.recovery_model_desc,d.state_desc,d.database_id;
     INSERT INTO #Secoes (Grupo, Titulo, Tabela, OrdenarPor, Descricao)
     VALUES (N'10', N'Backups (últimos 30 dias) e último CHECKDB', N'#D10_Backups', N'DatabaseName', N'Datas vazias = sem backup nos últimos 30 dias. LastGoodCheckDB 1900-01-01 = CHECKDB nunca executado com sucesso.');
 END TRY
@@ -2475,17 +2880,24 @@ END CATCH;
 
 /* Avisos de I/O > 15 segundos nos seis logs mais recentes. */
 CREATE TABLE #IOWarningResults(LogDate datetime,ProcessInfo nvarchar(128),LogText nvarchar(4000));
-BEGIN TRY
-    INSERT INTO #IOWarningResults EXEC xp_readerrorlog 0,1,N'taking longer than 15 seconds';
-    INSERT INTO #IOWarningResults EXEC xp_readerrorlog 1,1,N'taking longer than 15 seconds';
-    INSERT INTO #IOWarningResults EXEC xp_readerrorlog 2,1,N'taking longer than 15 seconds';
-    INSERT INTO #IOWarningResults EXEC xp_readerrorlog 3,1,N'taking longer than 15 seconds';
-    INSERT INTO #IOWarningResults EXEC xp_readerrorlog 4,1,N'taking longer than 15 seconds';
-    INSERT INTO #IOWarningResults EXEC xp_readerrorlog 5,1,N'taking longer than 15 seconds';
-END TRY
-BEGIN CATCH
-    INSERT INTO #IOWarningResults VALUES (GETDATE(),'ASSESSMENT',ERROR_MESSAGE());
-END CATCH;
+RAISERROR(N'[etapa] avisos de I/O no ErrorLog', 0, 1) WITH NOWAIT;
+/* V13.1: lê só os ErrorLogs que existem (ler um número inexistente falha dentro do INSERT...EXEC) */
+DECLARE @V13_LogN int = 0;
+IF @V13_PodeLerLog = 0
+    INSERT INTO #IOWarningResults VALUES (GETDATE(), 'ASSESSMENT', CASE WHEN @LerErrorLog = 0 THEN N'ErrorLog não lido (@LerErrorLog = 0; padrão no SQL Server 2012/2014).' ELSE N'ErrorLog não lido: exige sysadmin ou securityadmin.' END);
+WHILE @V13_PodeLerLog = 1 AND @V13_LogN <= 5
+BEGIN
+    IF EXISTS (SELECT 1 FROM #V13_Logs WHERE Arquivo = @V13_LogN)
+    BEGIN
+        BEGIN TRY
+            INSERT INTO #IOWarningResults EXEC master.dbo.xp_readerrorlog @V13_LogN, 1, N'taking longer than 15 seconds';
+        END TRY
+        BEGIN CATCH
+            INSERT INTO #IOWarningResults VALUES (GETDATE(),'ASSESSMENT',ERROR_MESSAGE());
+        END CATCH;
+    END;
+    SET @V13_LogN += 1;
+END;
 INSERT INTO #Secoes (Grupo, Titulo, Tabela, OrdenarPor, Descricao, ColunasLargas)
 VALUES (N'15', N'Avisos de I/O > 15 s no ErrorLog', N'#IOWarningResults', N'LogDate DESC', N'Ocorrências de "taking longer than 15 seconds" nos seis ErrorLogs mais recentes.', N'LogText');
 
@@ -2701,6 +3113,7 @@ END;
 
 END; /* IF @Modo IN (1,3) */
 
+RAISERROR(N'[etapa] exibição e montagem do HTML', 0, 1) WITH NOWAIT;
 /* ============================================================================
    EXIBIÇÃO DOS DETALHAMENTOS (SSMS) + MONTAGEM DO RELATÓRIO HTML
 ============================================================================ */
@@ -2713,6 +3126,20 @@ DECLARE @rHdr nvarchar(max), @rApply nvarchar(max), @rCells nvarchar(max), @rKV 
 DECLARE @LstOk nvarchar(1000)   = N'N''OK'',N''HEALTHY'',N''SYNCHRONIZED'',N''ONLINE'',N''CONNECTED'',N''STARTED'',N''Running'',N''Sucesso''';
 DECLARE @LstWarn nvarchar(1000) = N'N''ATENÇÃO'',N''PARTIALLY_HEALTHY'',N''RESTORING'',N''RECOVERING'',N''Stopped'',N''Paused'',N''Cancelado'',N''Nova tentativa''';
 DECLARE @DetSec nvarchar(max);
+/* V13: expressões por coluna (antes agregadas com STRING_AGG, que não existe no 2016 e anteriores) */
+CREATE TABLE #V13_Cols (column_id int NOT NULL PRIMARY KEY, Hdr nvarchar(max) NULL, ApplyExpr nvarchar(max) NULL,
+                        CellExpr nvarchar(max) NULL, KVExpr nvarchar(max) NULL);
+/* V13: FOR XML não aceita caracteres de controle (exceto TAB/LF/CR): são trocados por espaço nas colunas de texto */
+DECLARE @V13_CtrlIni nvarchar(max) = N'', @V13_CtrlFim nvarchar(max) = N'', @V13_c int = 0;
+WHILE @V13_c < 32
+BEGIN
+    IF @V13_c NOT IN (9, 10, 13)
+    BEGIN
+        SET @V13_CtrlIni += N'REPLACE(';
+        SET @V13_CtrlFim += N', NCHAR(' + CONVERT(nvarchar(2), @V13_c) + N'), N'' '')';
+    END;
+    SET @V13_c += 1;
+END;
 CREATE TABLE #V11_HtmlDet (Ordem int NOT NULL, Grupo nvarchar(10) NOT NULL, Titulo nvarchar(200) NOT NULL,
                            Guia varchar(20) NULL, Html nvarchar(max) NULL);
 DECLARE @LstCrit nvarchar(1000) = N'N''CRÍTICO'',N''NOT_HEALTHY'',N''SUSPECT'',N''EMERGENCY'',N''OFFLINE'',N''RECOVERY_PENDING'',N''DISCONNECTED'',N''NOT SYNCHRONIZING'',N''NOT_SYNCHRONIZING'',N''Falha''';
@@ -2763,21 +3190,19 @@ BEGIN
             BEGIN TRY
                 SELECT @rHdr = NULL, @rApply = NULL, @rCells = NULL, @rKV = NULL, @rRows = NULL, @rTotal = 0, @rNCols = 0;
 
+                DELETE FROM #V13_Cols;
+                INSERT INTO #V13_Cols (column_id, Hdr, ApplyExpr, CellExpr, KVExpr)
                 SELECT
-                    @rNCols = COUNT(*),
-                    @rHdr   = STRING_AGG(CAST(N'<th>' + REPLACE(REPLACE(REPLACE(c.name, N'&', N'&amp;'), N'<', N'&lt;'), N'>', N'&gt;') + N'</th>' AS nvarchar(max)), N'')
-                              WITHIN GROUP (ORDER BY c.column_id),
-                    @rApply = STRING_AGG(CAST(N'v' + CONVERT(nvarchar(10), c.column_id)
+                    c.column_id,
+                    CAST(N'<th>' + REPLACE(REPLACE(REPLACE(c.name, N'&', N'&amp;'), N'<', N'&lt;'), N'>', N'&gt;') + N'</th>' AS nvarchar(max)),
+                    CAST(N'v' + CONVERT(nvarchar(10), c.column_id)
                               + N' = REPLACE(REPLACE(REPLACE(ISNULL((' + ve.expr + N')'
                               /* COLLATE: colunas vindas do catálogo (ex.: Latin1_General_CI_AS_KS_WS) misturadas com a collation do tempdb
                                  (ex.: SQL_Latin1_General_CP1_CI_AI) geravam "Cannot resolve collation conflict for string_agg operation" */
-                              + N' COLLATE DATABASE_DEFAULT, N''''), N''&'', N''&amp;''), N''<'', N''&lt;''), N''>'', N''&gt;'')' AS nvarchar(max)), N', ')
-                              WITHIN GROUP (ORDER BY c.column_id),
-                    @rCells = STRING_AGG(CAST(ce.expr AS nvarchar(max)), N' + ')
-                              WITHIN GROUP (ORDER BY c.column_id),
-                    @rKV    = STRING_AGG(CAST(N'(' + CONVERT(nvarchar(10), c.column_id) + N', N'''
-                              + REPLACE(REPLACE(REPLACE(REPLACE(c.name, N'&', N'&amp;'), N'<', N'&lt;'), N'>', N'&gt;'), N'''', N'''''') + N''', x.v' + CONVERT(nvarchar(10), c.column_id) + N')' AS nvarchar(max)), N', ')
-                              WITHIN GROUP (ORDER BY c.column_id)
+                              + N' COLLATE DATABASE_DEFAULT, N''''), N''&'', N''&amp;''), N''<'', N''&lt;''), N''>'', N''&gt;'')' AS nvarchar(max)),
+                    CAST(ce.expr AS nvarchar(max)),
+                    CAST(N'(' + CONVERT(nvarchar(10), c.column_id) + N', N'''
+                              + REPLACE(REPLACE(REPLACE(REPLACE(c.name, N'&', N'&amp;'), N'<', N'&lt;'), N'>', N'&gt;'), N'''', N'''''') + N''', x.v' + CONVERT(nvarchar(10), c.column_id) + N')' AS nvarchar(max))
                 FROM tempdb.sys.columns AS c
                 CROSS APPLY (SELECT N't.' + QUOTENAME(c.name) AS col,
                                     CONVERT(nvarchar(10), c.column_id) AS id,
@@ -2789,8 +3214,8 @@ BEGIN
                                 WHEN c.system_type_id = 104 THEN N'CASE ' + q.col + N' WHEN 1 THEN N''Sim'' WHEN 0 THEN N''Não'' END'
                                 WHEN c.system_type_id IN (59,60,62,106,108,122) THEN N'FORMAT(' + q.col + N', N''N2'', N''pt-BR'')'
                                 WHEN c.system_type_id IN (165,173) THEN N'CONVERT(nvarchar(max), ' + q.col + N', 1)'
-                                WHEN c.system_type_id = 98 THEN N'CONVERT(nvarchar(4000), ' + q.col + N')'
-                                ELSE N'CONVERT(nvarchar(max), ' + q.col + N')'
+                                WHEN c.system_type_id = 98 THEN @V13_CtrlIni + N'(CONVERT(nvarchar(4000), ' + q.col + N') COLLATE Latin1_General_BIN2)' + @V13_CtrlFim
+                                ELSE @V13_CtrlIni + N'(CONVERT(nvarchar(max), ' + q.col + N') COLLATE Latin1_General_BIN2)' + @V13_CtrlFim
                              END AS expr) AS ve
                 CROSS APPLY (SELECT CASE WHEN q.isnum = 1
                                 THEN N'N''<td class="n">'' + ISNULL(NULLIF(x.v' + q.id + N', N''''), N''—'') + N''</td>'''
@@ -2801,6 +3226,12 @@ BEGIN
                              END AS expr) AS ce
                 WHERE c.object_id = OBJECT_ID(N'tempdb..' + @sTabela);
 
+                SELECT @rNCols = COUNT(*) FROM #V13_Cols;
+                SET @rHdr   = (SELECT Hdr AS [text()] FROM #V13_Cols ORDER BY column_id FOR XML PATH(''), TYPE).value('.', 'nvarchar(max)');
+                SET @rApply = STUFF((SELECT N', ' + ApplyExpr FROM #V13_Cols ORDER BY column_id FOR XML PATH(''), TYPE).value('.', 'nvarchar(max)'), 1, 2, N'');
+                SET @rCells = STUFF((SELECT N' + ' + CellExpr FROM #V13_Cols ORDER BY column_id FOR XML PATH(''), TYPE).value('.', 'nvarchar(max)'), 1, 3, N'');
+                SET @rKV    = STUFF((SELECT N', ' + KVExpr FROM #V13_Cols ORDER BY column_id FOR XML PATH(''), TYPE).value('.', 'nvarchar(max)'), 1, 2, N'');
+
                 SET @rSql = N'SELECT @Total = COUNT(*) FROM ' + @sTabela + N';';
                 EXEC sys.sp_executesql @rSql, N'@Total int OUTPUT', @Total = @rTotal OUTPUT;
 
@@ -2808,14 +3239,16 @@ BEGIN
                 SET @rVertical = CASE WHEN @rTotal = 1 AND @rNCols > 6 THEN 1 ELSE 0 END;
 
                 IF @rVertical = 1
-                    SET @rSql = N'SELECT @Rows = STRING_AGG(CAST(N''<tr><th>'' + kv.k + N''</th><td>'' + ISNULL(NULLIF(kv.v, N''''), N''—'') + N''</td></tr>'' AS nvarchar(max)), N'''') WITHIN GROUP (ORDER BY kv.o)'
+                    SET @rSql = N'SELECT @Rows = (SELECT CAST(N''<tr><th>'' + kv.k + N''</th><td>'' + ISNULL(NULLIF(kv.v, N''''), N''—'') + N''</td></tr>'' AS nvarchar(max))'
                               + NCHAR(13) + NCHAR(10) + N'FROM (SELECT TOP (1) * FROM ' + @sTabela + N') AS t'
                               + NCHAR(13) + NCHAR(10) + N'CROSS APPLY (SELECT ' + @rApply + N') AS x'
-                              + NCHAR(13) + NCHAR(10) + N'CROSS APPLY (VALUES ' + @rKV + N') AS kv(o, k, v);';
+                              + NCHAR(13) + NCHAR(10) + N'CROSS APPLY (VALUES ' + @rKV + N') AS kv(o, k, v)'
+                              + NCHAR(13) + NCHAR(10) + N'ORDER BY kv.o FOR XML PATH(''''), TYPE).value(''.'', ''nvarchar(max)'');';
                 ELSE
-                    SET @rSql = N'SELECT @Rows = STRING_AGG(CAST(N''<tr>'' + ' + @rCells + N' + N''</tr>'' AS nvarchar(max)), N'''') WITHIN GROUP (ORDER BY ' + @sOrd + N')'
+                    SET @rSql = N'SELECT @Rows = (SELECT CAST(N''<tr>'' + ' + @rCells + N' + N''</tr>'' AS nvarchar(max))'
                               + NCHAR(13) + NCHAR(10) + N'FROM (SELECT TOP (@Max) * FROM ' + @sTabela + N' ORDER BY ' + @sOrd + N') AS t'
-                              + NCHAR(13) + NCHAR(10) + N'CROSS APPLY (SELECT ' + @rApply + N') AS x;';
+                              + NCHAR(13) + NCHAR(10) + N'CROSS APPLY (SELECT ' + @rApply + N') AS x'
+                              + NCHAR(13) + NCHAR(10) + N'ORDER BY ' + @sOrd + N' FOR XML PATH(''''), TYPE).value(''.'', ''nvarchar(max)'');';
 
                 IF @rTotal > 0
                     EXEC sys.sp_executesql @rSql, N'@Max int, @Rows nvarchar(max) OUTPUT', @Max = @HtmlMaxLinhas, @Rows = @rRows OUTPUT;
@@ -3089,17 +3522,19 @@ BEGIN
     DECLARE @Nav nvarchar(max), @CapGrid nvarchar(max) = N'', @CapCpu nvarchar(max) = N'', @Pane nvarchar(max),
             @gPos int, @gId varchar(20), @gRotulo nvarchar(60), @gLead nvarchar(400);
 
-    SELECT @Nav = STRING_AGG(CAST(
+    SELECT @Nav = (SELECT CAST(
                 N'<button type="button" data-t="' + g.Id + N'" onclick="tab(''' + g.Id + N''')">' + g.Curto
               + CASE WHEN g.Id <> 'checklist' AND n.c + n.w > 0
                      THEN N'<span class="n ' + CASE WHEN n.c > 0 THEN N'crit' ELSE N'warn' END + N'">' + CONVERT(nvarchar(10), n.c + n.w) + N'</span>'
                      ELSE N'' END
-              + N'</button>' AS nvarchar(max)), N'') WITHIN GROUP (ORDER BY g.Pos)
+              + N'</button>' AS nvarchar(max))
     FROM @Guias AS g
     CROSS APPLY (SELECT ISNULL(SUM(CASE WHEN a.Status = N'CRÍTICO' THEN 1 ELSE 0 END), 0) AS c,
                         ISNULL(SUM(CASE WHEN a.Status = N'ATENÇÃO' THEN 1 ELSE 0 END), 0) AS w
                  FROM #Achados AS a
-                 WHERE a.Guia = g.Id OR g.Id = 'atencao') AS n;
+                 WHERE a.Guia = g.Id OR g.Id = 'atencao') AS n
+    ORDER BY g.Pos
+    FOR XML PATH(''), TYPE).value('.', 'nvarchar(max)');
 
     /* ------------------------------------------------------------------------
        Cabeçalho / capa
@@ -3174,10 +3609,10 @@ BEGIN
                + N'</div></section>';
 
     SELECT @Tmp = NULL, @Tmp2 = NULL;
-    SELECT @Tmp = STRING_AGG(CAST(a.Linha AS nvarchar(max)), N'') WITHIN GROUP (ORDER BY a.Ordem)
-    FROM #Achados AS a WHERE a.Guia = 'geral';
-    SELECT @Tmp2 = STRING_AGG(CAST(d.Html AS nvarchar(max)), N'') WITHIN GROUP (ORDER BY d.Ordem)
-    FROM #V11_HtmlDet AS d WHERE d.Guia = 'geral';
+    SET @Tmp = (SELECT CAST(a.Linha AS nvarchar(max)) FROM #Achados AS a WHERE a.Guia = 'geral'
+                ORDER BY a.Ordem FOR XML PATH(''), TYPE).value('.', 'nvarchar(max)');
+    SET @Tmp2 = (SELECT CAST(d.Html AS nvarchar(max)) FROM #V11_HtmlDet AS d WHERE d.Guia = 'geral'
+                 ORDER BY d.Ordem FOR XML PATH(''), TYPE).value('.', 'nvarchar(max)');
     IF @Tmp IS NOT NULL OR @Tmp2 IS NOT NULL
         SET @Html += N'<section>'
                    + CASE WHEN @Tmp IS NULL THEN N''
@@ -3194,14 +3629,16 @@ BEGIN
        02 - Pontos de atenção
     ------------------------------------------------------------------------ */
     SET @Tmp = NULL;
-    SELECT @Tmp = STRING_AGG(CAST(
+    SELECT @Tmp = (SELECT CAST(
                 N'<tr><td><span class="b ' + CASE a.Status WHEN N'CRÍTICO' THEN N'crit' ELSE N'warn' END + N'">' + a.Status + N'</span></td>'
               + N'<td>' + REPLACE(REPLACE(REPLACE(a.Categoria, N'&', N'&amp;'), N'<', N'&lt;'), N'>', N'&gt;') + N'</td><td>' + REPLACE(REPLACE(REPLACE(a.Indicador, N'&', N'&amp;'), N'<', N'&lt;'), N'>', N'&gt;') + N'</td>'
               + N'<td class="n">' + ISNULL(NULLIF(REPLACE(REPLACE(REPLACE(ISNULL(a.Valor, N''), N'&', N'&amp;'), N'<', N'&lt;'), N'>', N'&gt;'), N''), N'—') + N'</td>'
               + N'<td class="obs">' + ISNULL(NULLIF(REPLACE(REPLACE(REPLACE(ISNULL(a.Observacao, N''), N'&', N'&amp;'), N'<', N'&lt;'), N'>', N'&gt;'), N''), N'—') + N'</td></tr>'
-           AS nvarchar(max)), N'') WITHIN GROUP (ORDER BY CASE a.Status WHEN N'CRÍTICO' THEN 0 ELSE 1 END, a.Ordem)
+           AS nvarchar(max))
     FROM #Achados AS a
-    WHERE a.Status IN (N'CRÍTICO', N'ATENÇÃO');
+    WHERE a.Status IN (N'CRÍTICO', N'ATENÇÃO')
+    ORDER BY CASE a.Status WHEN N'CRÍTICO' THEN 0 ELSE 1 END, a.Ordem
+    FOR XML PATH(''), TYPE).value('.', 'nvarchar(max)');
 
     SET @Html += N'<div class="tabpane" id="t-atencao"><section id="atencao"><h2><span class="num">02</span>Pontos de atenção</h2>'
                + N'<p class="lead">Itens classificados automaticamente como CRÍTICO ou ATENÇÃO. A classificação é indicativa e deve ser validada com o contexto do ambiente e do negócio.</p>'
@@ -3215,11 +3652,11 @@ BEGIN
     ------------------------------------------------------------------------ */
     SET @Tmp = NULL;
     BEGIN TRY
-        SELECT @Tmp = STRING_AGG(CAST(
+        SELECT @Tmp = (SELECT CAST(
                     N'<span class="n">' + REPLACE(REPLACE(REPLACE(v.mp, N'&', N'&amp;'), N'<', N'&lt;'), N'>', N'&gt;') + N'</span><div class="bar"><i class="' + k.cls + N'" style="width:' + CONVERT(nvarchar(10), m.usedpct) + N'%">'
                   + CONVERT(nvarchar(10), m.usedpct) + N'</i></div><span class="t">' + FORMAT(m.usedGB, N'N1', N'pt-BR') + N' / ' + FORMAT(m.totalGB, N'N1', N'pt-BR')
                   + N' GB · ' + CONVERT(nvarchar(10), m.freepct) + N'% livre</span>'
-               AS nvarchar(max)), N'') WITHIN GROUP (ORDER BY v.mp)
+               AS nvarchar(max))
         FROM
         (
             SELECT DISTINCT vs.volume_mount_point AS mp, vs.total_bytes, vs.available_bytes
@@ -3231,7 +3668,9 @@ BEGIN
                             CONVERT(int, ROUND(v.available_bytes * 100.0 / NULLIF(v.total_bytes, 0), 0)) AS freepct,
                             (v.total_bytes - v.available_bytes) / 1073741824.0 AS usedGB,
                             v.total_bytes / 1073741824.0 AS totalGB) AS m
-        CROSS APPLY (SELECT CASE WHEN m.freepct < 10 THEN N'crit' WHEN m.freepct < 15 THEN N'warn' ELSE N'ok' END AS cls) AS k;
+        CROSS APPLY (SELECT CASE WHEN m.freepct < 10 THEN N'crit' WHEN m.freepct < 15 THEN N'warn' ELSE N'ok' END AS cls) AS k
+        ORDER BY v.mp
+        FOR XML PATH(''), TYPE).value('.', 'nvarchar(max)');
     END TRY
     BEGIN CATCH
         INSERT INTO #ColetaErros (Secao, Mensagem) VALUES (N'Capacidade - volumes (HTML)', ERROR_MESSAGE());
@@ -3246,15 +3685,17 @@ BEGIN
             GROUP BY database_id
             ORDER BY SUM(CONVERT(bigint, size)) DESC
         ), mx AS (SELECT MAX(gb) AS mx FROM s)
-        SELECT @Tmp2 = STRING_AGG(CAST(
+        SELECT @Tmp2 = (SELECT CAST(
                     N'<span class="n">' + REPLACE(REPLACE(REPLACE(ISNULL(DB_NAME(s.database_id), N'database_id ' + CONVERT(nvarchar(10), s.database_id)), N'&', N'&amp;'), N'<', N'&lt;'), N'>', N'&gt;') + N'</span>'
                   + N'<div class="bar"><i class="db" style="width:' + CONVERT(nvarchar(10), w.pct) + N'%">' + CONVERT(nvarchar(10), w.pct) + N'</i></div>'
                   + N'<span class="t">' + FORMAT(s.gb, CASE WHEN s.gb < 10 THEN N'N2' ELSE N'N1' END, N'pt-BR') + N' GB</span>'
-               AS nvarchar(max)), N'') WITHIN GROUP (ORDER BY s.gb DESC)
+               AS nvarchar(max))
         FROM s
         CROSS JOIN mx
         CROSS APPLY (SELECT CASE WHEN s.gb * 100.0 / NULLIF(mx.mx, 0) < 1 THEN 1
-                                 ELSE CONVERT(int, ROUND(s.gb * 100.0 / NULLIF(mx.mx, 0), 0)) END AS pct) AS w;
+                                 ELSE CONVERT(int, ROUND(s.gb * 100.0 / NULLIF(mx.mx, 0), 0)) END AS pct) AS w
+        ORDER BY s.gb DESC
+        FOR XML PATH(''), TYPE).value('.', 'nvarchar(max)');
     END TRY
     BEGIN CATCH
         INSERT INTO #ColetaErros (Secao, Mensagem) VALUES (N'Capacidade - databases (HTML)', ERROR_MESSAGE());
@@ -3298,14 +3739,19 @@ BEGIN
             SELECT ROW_NUMBER() OVER (ORDER BY record_id) AS i, COUNT(*) OVER () AS n, SqlCpu, OthCpu, EventTime
             FROM rb
         )
-        SELECT
-            @PtsSql = STRING_AGG(CAST(p.x + N',' + CONVERT(nvarchar(20), CONVERT(decimal(7,1), 10 + 140.0 * (1 - ISNULL(o.SqlCpu, 0) / 100.0))) AS nvarchar(max)), N' ') WITHIN GROUP (ORDER BY o.i),
-            @PtsOth = STRING_AGG(CAST(p.x + N',' + CONVERT(nvarchar(20), CONVERT(decimal(7,1), 10 + 140.0 * (1 - ISNULL(o.OthCpu, 0) / 100.0))) AS nvarchar(max)), N' ') WITHIN GROUP (ORDER BY o.i),
-            @CpuN = MAX(o.n), @CpuIni = MIN(o.EventTime), @CpuFim = MAX(o.EventTime),
-            @CpuMed = AVG(o.SqlCpu), @CpuMax = MAX(o.SqlCpu)
+        SELECT o.i, o.n, o.SqlCpu, o.OthCpu, o.EventTime,
+               CAST(p.x + N',' + CONVERT(nvarchar(20), CONVERT(decimal(7,1), 10 + 140.0 * (1 - ISNULL(o.SqlCpu, 0) / 100.0))) AS nvarchar(max)) AS PtSql,
+               CAST(p.x + N',' + CONVERT(nvarchar(20), CONVERT(decimal(7,1), 10 + 140.0 * (1 - ISNULL(o.OthCpu, 0) / 100.0))) AS nvarchar(max)) AS PtOth
+        INTO #V13_CpuPts
         FROM o
         CROSS APPLY (SELECT CONVERT(nvarchar(20), CONVERT(decimal(7,1),
                         CASE WHEN o.n <= 1 THEN 40 ELSE 40 + (o.i - 1) * 960.0 / (o.n - 1) END)) AS x) AS p;
+
+        SELECT @CpuN = MAX(n), @CpuIni = MIN(EventTime), @CpuFim = MAX(EventTime),
+               @CpuMed = AVG(SqlCpu), @CpuMax = MAX(SqlCpu)
+        FROM #V13_CpuPts;
+        SET @PtsSql = STUFF((SELECT N' ' + PtSql FROM #V13_CpuPts ORDER BY i FOR XML PATH(''), TYPE).value('.', 'nvarchar(max)'), 1, 1, N'');
+        SET @PtsOth = STUFF((SELECT N' ' + PtOth FROM #V13_CpuPts ORDER BY i FOR XML PATH(''), TYPE).value('.', 'nvarchar(max)'), 1, 1, N'');
     END TRY
     BEGIN CATCH
         INSERT INTO #ColetaErros (Secao, Mensagem) VALUES (N'Capacidade - CPU (HTML)', ERROR_MESSAGE());
@@ -3339,11 +3785,11 @@ BEGIN
     BEGIN
         SELECT @Tmp = NULL, @Tmp2 = NULL;
 
-        SELECT @Tmp = STRING_AGG(CAST(a.Linha AS nvarchar(max)), N'') WITHIN GROUP (ORDER BY a.Ordem)
-        FROM #Achados AS a WHERE a.Guia = @gId;
+        SET @Tmp = (SELECT CAST(a.Linha AS nvarchar(max)) FROM #Achados AS a WHERE a.Guia = @gId
+                    ORDER BY a.Ordem FOR XML PATH(''), TYPE).value('.', 'nvarchar(max)');
 
-        SELECT @Tmp2 = STRING_AGG(CAST(d.Html AS nvarchar(max)), N'') WITHIN GROUP (ORDER BY d.Ordem)
-        FROM #V11_HtmlDet AS d WHERE d.Guia = @gId;
+        SET @Tmp2 = (SELECT CAST(d.Html AS nvarchar(max)) FROM #V11_HtmlDet AS d WHERE d.Guia = @gId
+                     ORDER BY d.Ordem FOR XML PATH(''), TYPE).value('.', 'nvarchar(max)');
 
         SET @Pane = N'<div class="tabpane" id="t-' + @gId + N'"><section><h2><span class="num">' + RIGHT(N'0' + CONVERT(nvarchar(2), @gPos), 2) + N'</span>' + @gRotulo + N'</h2>'
                   + N'<p class="lead">' + @gLead + N'</p>'
@@ -3368,19 +3814,21 @@ BEGIN
        11 - Checklist completo
     ------------------------------------------------------------------------ */
     SET @Tmp = NULL;
-    SELECT @Tmp = STRING_AGG(CAST(
+    SELECT @Tmp = (SELECT CAST(
                 CASE WHEN a.rn = 1 THEN N'<tr class="grp"><td colspan="4">' + REPLACE(REPLACE(REPLACE(a.Categoria, N'&', N'&amp;'), N'<', N'&lt;'), N'>', N'&gt;') + N'</td></tr>' ELSE N'' END
               + N'<tr><td>' + REPLACE(REPLACE(REPLACE(a.Indicador, N'&', N'&amp;'), N'<', N'&lt;'), N'>', N'&gt;') + N'</td>'
               + N'<td class="n">' + ISNULL(NULLIF(REPLACE(REPLACE(REPLACE(ISNULL(a.Valor, N''), N'&', N'&amp;'), N'<', N'&lt;'), N'>', N'&gt;'), N''), N'—') + N'</td>'
               + N'<td><span class="b ' + CASE a.Status WHEN N'OK' THEN N'ok' WHEN N'ATENÇÃO' THEN N'warn' WHEN N'CRÍTICO' THEN N'crit' ELSE N'info' END + N'">' + a.Status + N'</span></td>'
               + N'<td class="obs">' + ISNULL(NULLIF(REPLACE(REPLACE(REPLACE(ISNULL(a.Observacao, N''), N'&', N'&amp;'), N'<', N'&lt;'), N'>', N'&gt;'), N''), N'—') + N'</td></tr>'
-           AS nvarchar(max)), N'') WITHIN GROUP (ORDER BY a.CatOrdem, a.Ordem)
+           AS nvarchar(max))
     FROM
     (
         SELECT *, ROW_NUMBER() OVER (PARTITION BY Categoria ORDER BY Ordem) AS rn,
                   MIN(Ordem) OVER (PARTITION BY Categoria) AS CatOrdem
         FROM #Achados
-    ) AS a;
+    ) AS a
+    ORDER BY a.CatOrdem, a.Ordem
+    FOR XML PATH(''), TYPE).value('.', 'nvarchar(max)');
 
     SET @Html += N'<div class="tabpane" id="t-checklist"><section id="checklist"><h2><span class="num">11</span>Checklist do assessment</h2>'
                + N'<p class="lead">Todas as verificações executadas, agrupadas por categoria.</p>'
@@ -3397,9 +3845,10 @@ BEGIN
     BEGIN
         SET @Sec += 1;
         SET @Tmp = NULL;
-        SELECT @Tmp = STRING_AGG(CAST(N'<tr><td>' + REPLACE(REPLACE(REPLACE(Secao, N'&', N'&amp;'), N'<', N'&lt;'), N'>', N'&gt;') + N'</td><td class="obs">' + REPLACE(REPLACE(REPLACE(ISNULL(Mensagem, N'-'), N'&', N'&amp;'), N'<', N'&lt;'), N'>', N'&gt;') + N'</td></tr>' AS nvarchar(max)), N'')
-                      WITHIN GROUP (ORDER BY ID)
-        FROM #ColetaErros;
+        SET @Tmp = (SELECT CAST(N'<tr><td>' + REPLACE(REPLACE(REPLACE(Secao, N'&', N'&amp;'), N'<', N'&lt;'), N'>', N'&gt;') + N'</td><td class="obs">' + REPLACE(REPLACE(REPLACE(ISNULL(Mensagem, N'-'), N'&', N'&amp;'), N'<', N'&lt;'), N'>', N'&gt;') + N'</td></tr>' AS nvarchar(max))
+                    FROM #ColetaErros
+                    ORDER BY ID
+                    FOR XML PATH(''), TYPE).value('.', 'nvarchar(max)');
         SET @Html += N'<section id="coleta"><h2><span class="num">' + CONVERT(nvarchar(2), @Sec) + N'</span>Observações da coleta</h2>'
                    + N'<p class="lead">Itens que não puderam ser coletados (geralmente por permissão da conta de execução). As demais seções não foram afetadas.</p>'
                    + N'<div class="tw"><table><thead><tr><th>Seção</th><th>Mensagem</th></tr></thead><tbody>' + @Tmp + N'</tbody></table></div></section>';
@@ -3459,15 +3908,78 @@ PRINT 'O Dashboard é o primeiro resultset quando o modo inclui o Dashboard.';
 PRINT 'O relatório HTML é o último resultset quando @GerarHTML = 1.';
 PRINT '=================================================================';
 
-DROP TABLE IF EXISTS #Dashboard, #AssessmentSummary, #LogSpace, #Secoes, #ColetaErros, #Achados,
-    #D01_Instancia, #D02_Hardware, #D02_HostInfo, #D02_Servicos, #D03_ClusterNodes, #D03_ClusterProps,
-    #D04_AGs, #D04_Replicas, #D04_Databases, #D04_ForaAG, #D04_Cluster, #D05_LinkedServers, #D06_Endpoints,
-    #D07_Databases, #D08_Arquivos, #D08_Volumes, #D08_Drives, #D09_TempdbArquivos, #D09_VersionStore,
-    #D10_Backups, #D11_Jobs, #D11_Alertas, #D12_Logins, #D13_Config, #D13_ConfigPendente,
-    #D14_ProcessMemory, #D14_SysMemory, #D14_PLE, #D14_CPU, #D15_IOLatencia, #D15_IOPorDB,
-    #IOWarningResults, #D16_SuspectPages, #D16_TraceFlags, #D17_BufferPool, #D17_VLF, #D18_Waits,
-    #D19_Permissoes, #D19_ServerRoles, #D19_PoliticaSenha, #D20_Objetos, #V10_FragBase, #D20_Fragmentacao,
-    #D20_FragResumo, #D20_MissingIndexes, #D21_TopDuracao, #D21_TopCPU, #D22_Sessoes, #D23_BackupHist,
-    #D23_BackupLog, #D24_JobAgenda, #V11_LSJob, #D25_LSPrimario, #D25_LSSecundario, #D25_LSMonitor,
-    #D25_LSJobs, #D25_LSErros, #V11_HtmlDet;
+/* V13: DROP TABLE IF EXISTS só existe a partir do 2016 */
+IF OBJECT_ID('tempdb..#Dashboard') IS NOT NULL DROP TABLE #Dashboard;
+IF OBJECT_ID('tempdb..#AssessmentSummary') IS NOT NULL DROP TABLE #AssessmentSummary;
+IF OBJECT_ID('tempdb..#LogSpace') IS NOT NULL DROP TABLE #LogSpace;
+IF OBJECT_ID('tempdb..#Secoes') IS NOT NULL DROP TABLE #Secoes;
+IF OBJECT_ID('tempdb..#ColetaErros') IS NOT NULL DROP TABLE #ColetaErros;
+IF OBJECT_ID('tempdb..#Achados') IS NOT NULL DROP TABLE #Achados;
+IF OBJECT_ID('tempdb..#D01_Instancia') IS NOT NULL DROP TABLE #D01_Instancia;
+IF OBJECT_ID('tempdb..#D02_Hardware') IS NOT NULL DROP TABLE #D02_Hardware;
+IF OBJECT_ID('tempdb..#D02_HostInfo') IS NOT NULL DROP TABLE #D02_HostInfo;
+IF OBJECT_ID('tempdb..#D02_Servicos') IS NOT NULL DROP TABLE #D02_Servicos;
+IF OBJECT_ID('tempdb..#D03_ClusterNodes') IS NOT NULL DROP TABLE #D03_ClusterNodes;
+IF OBJECT_ID('tempdb..#D03_ClusterProps') IS NOT NULL DROP TABLE #D03_ClusterProps;
+IF OBJECT_ID('tempdb..#D04_AGs') IS NOT NULL DROP TABLE #D04_AGs;
+IF OBJECT_ID('tempdb..#D04_Replicas') IS NOT NULL DROP TABLE #D04_Replicas;
+IF OBJECT_ID('tempdb..#D04_Databases') IS NOT NULL DROP TABLE #D04_Databases;
+IF OBJECT_ID('tempdb..#D04_ForaAG') IS NOT NULL DROP TABLE #D04_ForaAG;
+IF OBJECT_ID('tempdb..#D04_Cluster') IS NOT NULL DROP TABLE #D04_Cluster;
+IF OBJECT_ID('tempdb..#D05_LinkedServers') IS NOT NULL DROP TABLE #D05_LinkedServers;
+IF OBJECT_ID('tempdb..#D06_Endpoints') IS NOT NULL DROP TABLE #D06_Endpoints;
+IF OBJECT_ID('tempdb..#D07_Databases') IS NOT NULL DROP TABLE #D07_Databases;
+IF OBJECT_ID('tempdb..#D08_Arquivos') IS NOT NULL DROP TABLE #D08_Arquivos;
+IF OBJECT_ID('tempdb..#D08_Volumes') IS NOT NULL DROP TABLE #D08_Volumes;
+IF OBJECT_ID('tempdb..#D08_Drives') IS NOT NULL DROP TABLE #D08_Drives;
+IF OBJECT_ID('tempdb..#D09_TempdbArquivos') IS NOT NULL DROP TABLE #D09_TempdbArquivos;
+IF OBJECT_ID('tempdb..#D09_VersionStore') IS NOT NULL DROP TABLE #D09_VersionStore;
+IF OBJECT_ID('tempdb..#D10_Backups') IS NOT NULL DROP TABLE #D10_Backups;
+IF OBJECT_ID('tempdb..#D11_Jobs') IS NOT NULL DROP TABLE #D11_Jobs;
+IF OBJECT_ID('tempdb..#D11_Alertas') IS NOT NULL DROP TABLE #D11_Alertas;
+IF OBJECT_ID('tempdb..#D12_Logins') IS NOT NULL DROP TABLE #D12_Logins;
+IF OBJECT_ID('tempdb..#D13_Config') IS NOT NULL DROP TABLE #D13_Config;
+IF OBJECT_ID('tempdb..#D13_ConfigPendente') IS NOT NULL DROP TABLE #D13_ConfigPendente;
+IF OBJECT_ID('tempdb..#D14_ProcessMemory') IS NOT NULL DROP TABLE #D14_ProcessMemory;
+IF OBJECT_ID('tempdb..#D14_SysMemory') IS NOT NULL DROP TABLE #D14_SysMemory;
+IF OBJECT_ID('tempdb..#D14_PLE') IS NOT NULL DROP TABLE #D14_PLE;
+IF OBJECT_ID('tempdb..#D14_CPU') IS NOT NULL DROP TABLE #D14_CPU;
+IF OBJECT_ID('tempdb..#D15_IOLatencia') IS NOT NULL DROP TABLE #D15_IOLatencia;
+IF OBJECT_ID('tempdb..#D15_IOPorDB') IS NOT NULL DROP TABLE #D15_IOPorDB;
+IF OBJECT_ID('tempdb..#IOWarningResults') IS NOT NULL DROP TABLE #IOWarningResults;
+IF OBJECT_ID('tempdb..#D16_SuspectPages') IS NOT NULL DROP TABLE #D16_SuspectPages;
+IF OBJECT_ID('tempdb..#D16_TraceFlags') IS NOT NULL DROP TABLE #D16_TraceFlags;
+IF OBJECT_ID('tempdb..#D17_BufferPool') IS NOT NULL DROP TABLE #D17_BufferPool;
+IF OBJECT_ID('tempdb..#D17_VLF') IS NOT NULL DROP TABLE #D17_VLF;
+IF OBJECT_ID('tempdb..#D18_Waits') IS NOT NULL DROP TABLE #D18_Waits;
+IF OBJECT_ID('tempdb..#D19_Permissoes') IS NOT NULL DROP TABLE #D19_Permissoes;
+IF OBJECT_ID('tempdb..#D19_ServerRoles') IS NOT NULL DROP TABLE #D19_ServerRoles;
+IF OBJECT_ID('tempdb..#D19_PoliticaSenha') IS NOT NULL DROP TABLE #D19_PoliticaSenha;
+IF OBJECT_ID('tempdb..#D20_Objetos') IS NOT NULL DROP TABLE #D20_Objetos;
+IF OBJECT_ID('tempdb..#V10_FragBase') IS NOT NULL DROP TABLE #V10_FragBase;
+IF OBJECT_ID('tempdb..#D20_Fragmentacao') IS NOT NULL DROP TABLE #D20_Fragmentacao;
+IF OBJECT_ID('tempdb..#D20_FragResumo') IS NOT NULL DROP TABLE #D20_FragResumo;
+IF OBJECT_ID('tempdb..#D20_MissingIndexes') IS NOT NULL DROP TABLE #D20_MissingIndexes;
+IF OBJECT_ID('tempdb..#D21_TopDuracao') IS NOT NULL DROP TABLE #D21_TopDuracao;
+IF OBJECT_ID('tempdb..#D21_TopCPU') IS NOT NULL DROP TABLE #D21_TopCPU;
+IF OBJECT_ID('tempdb..#D22_Sessoes') IS NOT NULL DROP TABLE #D22_Sessoes;
+IF OBJECT_ID('tempdb..#D23_BackupHist') IS NOT NULL DROP TABLE #D23_BackupHist;
+IF OBJECT_ID('tempdb..#D23_BackupLog') IS NOT NULL DROP TABLE #D23_BackupLog;
+IF OBJECT_ID('tempdb..#D24_JobAgenda') IS NOT NULL DROP TABLE #D24_JobAgenda;
+IF OBJECT_ID('tempdb..#V11_LSJob') IS NOT NULL DROP TABLE #V11_LSJob;
+IF OBJECT_ID('tempdb..#D25_LSPrimario') IS NOT NULL DROP TABLE #D25_LSPrimario;
+IF OBJECT_ID('tempdb..#D25_LSSecundario') IS NOT NULL DROP TABLE #D25_LSSecundario;
+IF OBJECT_ID('tempdb..#D25_LSMonitor') IS NOT NULL DROP TABLE #D25_LSMonitor;
+IF OBJECT_ID('tempdb..#D25_LSJobs') IS NOT NULL DROP TABLE #D25_LSJobs;
+IF OBJECT_ID('tempdb..#D25_LSErros') IS NOT NULL DROP TABLE #D25_LSErros;
+IF OBJECT_ID('tempdb..#V11_HtmlDet') IS NOT NULL DROP TABLE #V11_HtmlDet;
+IF OBJECT_ID('tempdb..#V13_Host') IS NOT NULL DROP TABLE #V13_Host;
+IF OBJECT_ID('tempdb..#V13_ErrLog') IS NOT NULL DROP TABLE #V13_ErrLog;
+IF OBJECT_ID('tempdb..#V13_CheckDB') IS NOT NULL DROP TABLE #V13_CheckDB;
+IF OBJECT_ID('tempdb..#V13_DbInfo') IS NOT NULL DROP TABLE #V13_DbInfo;
+IF OBJECT_ID('tempdb..#V13_LogInfo') IS NOT NULL DROP TABLE #V13_LogInfo;
+IF OBJECT_ID('tempdb..#V13_FixedDrives') IS NOT NULL DROP TABLE #V13_FixedDrives;
+IF OBJECT_ID('tempdb..#V13_Cols') IS NOT NULL DROP TABLE #V13_Cols;
+IF OBJECT_ID('tempdb..#V13_CpuPts') IS NOT NULL DROP TABLE #V13_CpuPts;
+IF OBJECT_ID('tempdb..#V13_Logs') IS NOT NULL DROP TABLE #V13_Logs;
 GO

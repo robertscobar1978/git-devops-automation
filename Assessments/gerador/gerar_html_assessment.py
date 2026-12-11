@@ -3,7 +3,7 @@
 """
 Gera o relatório HTML do SQL Server Assessment (Solo Network) a partir do
 arquivo .rpt produzido pelo SSMS (Resultados em arquivo) ao executar o
-SQL_Server_Assessment_Profissional_v12.sql no cliente (aceita também
+SQL_Server_Assessment_Profissional_v13.sql (ou v12) no cliente (aceita também
 .rpt das versões anteriores).
 
 O HTML segue o layout do relatório v12 (guias, resumo executivo, checklist)
@@ -836,7 +836,8 @@ class Relatorio:
         if not versao_nome or not versao_nome.startswith('SQL Server'):
             maj = (self.prop('ProductVersion') or '').split('.')[0]
             versao_nome = {'17': 'SQL Server 2025', '16': 'SQL Server 2022', '15': 'SQL Server 2019',
-                           '14': 'SQL Server 2017', '13': 'SQL Server 2016'}.get(maj, 'SQL Server')
+                           '14': 'SQL Server 2017', '13': 'SQL Server 2016', '12': 'SQL Server 2014',
+                           '11': 'SQL Server 2012'}.get(maj, 'SQL Server')
         upd = self.prop('ProductUpdateLevel')
         versao = f"{versao_nome} · {self.prop('ProductVersion') or ''} · {self.prop('ProductLevel') or ''}" + (f' {upd}' if upd else '')
         hi = self.rs('Sistema operacional')
