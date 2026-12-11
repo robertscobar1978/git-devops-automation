@@ -12,6 +12,12 @@
  - Algumas informações dependem das permissões da conta de execução
    (recomendado: sysadmin ou VIEW SERVER STATE + acesso de leitura à msdb).
 
+ NOVIDADES DA V13.4 (12/2026)
+ - SQL Server 2012/2014: o ErrorLog não é lido por padrão (@LerErrorLog = NULL ->
+   automático). No 2014 SP3 o xp_readerrorlog dentro de INSERT...EXEC fazia o primeiro
+   resultset seguinte falhar com "A severe error occurred". Sockets/cores e IFI ficam
+   N/D e os avisos de I/O > 15 s não são buscados nessas versões.
+
  NOVIDADES DA V13.2 (12/2026)
  - Mensagens "[etapa] ..." (RAISERROR WITH NOWAIT) mostram no SSMS/PowerShell em que
    ponto a coleta está; se houver erro, a última etapa exibida indica onde parou.
@@ -122,7 +128,7 @@ DECLARE @Cliente nvarchar(200) = N'';  /* nome do cliente exibido na capa do rel
 DECLARE @HtmlMaxLinhas int = 500;      /* máximo de linhas por tabela de detalhe no HTML */
 DECLARE @ColetarFragmentacao bit = 1;  /* V10: 0 = não coleta fragmentação (instâncias muito grandes / horário de pico) */
 DECLARE @FragMinPaginas int = 1000;    /* V10: ignora índices menores que isso (~8 MB) */
-DECLARE @LerErrorLog bit = 1;          /* V13.2: 0 = não lê o ErrorLog (xp_readerrorlog / xp_enumerrorlogs) */
+DECLARE @LerErrorLog bit = NULL;       /* V13.4: ErrorLog (xp_readerrorlog / xp_enumerrorlogs). NULL = automático (lê no 2016+, não lê no 2012/2014); 1 = sempre; 0 = nunca */
 DECLARE @UsarDBCC bit = 1;             /* V13.2: 0 = não roda DBCC LOGINFO / DBCC DBINFO (SQL 2014 e anteriores) */
 
 /* V13: ProductMajorVersion não existe em builds antigos do 2012/2014; usa o 1º número de ProductVersion */
@@ -151,7 +157,7 @@ DECLARE @ServerName nvarchar(128) =
 DECLARE @AssessmentDate datetime =
     GETDATE();
 
-DECLARE @ScriptVersao nvarchar(20) = N'v13.3';
+DECLARE @ScriptVersao nvarchar(20) = N'v13.4';
 
 /* Fim do suporte estendido Microsoft por versão principal (NULL = não mapeado) */
 DECLARE @FimSuporte date =
@@ -391,6 +397,9 @@ DECLARE @V13_Sql nvarchar(max), @V13_Txt nvarchar(4000), @V13_Pos int, @V13_Fim 
    (.ps1/SqlClient) como "A severe error occurred on the current command" e descartar o HTML (visto no 2014).
    Por isso essas chamadas só rodam quando a conta tem permissão e o alvo existe (ErrorLog, database acessível). */
 DECLARE @V13_Sysadmin bit = CASE WHEN IS_SRVROLEMEMBER('sysadmin') = 1 THEN 1 ELSE 0 END;
+/* V13.4: no SQL 2014 o INSERT...EXEC de xp_readerrorlog deixava a sessão com erro pendente sem mensagem e o primeiro
+   resultset seguinte vinha como "A severe error occurred" (SSMS e PowerShell). Por padrão não lê o ErrorLog antes do 2016. */
+SET @LerErrorLog = ISNULL(@LerErrorLog, CASE WHEN @ProductMajorVersion >= 13 THEN 1 ELSE 0 END);
 DECLARE @V13_PodeLerLog bit = CASE WHEN @LerErrorLog = 1 AND (IS_SRVROLEMEMBER('sysadmin') = 1 OR IS_SRVROLEMEMBER('securityadmin') = 1) THEN 1 ELSE 0 END;
 RAISERROR(N'[etapa] lista de ErrorLogs (xp_enumerrorlogs)', 0, 1) WITH NOWAIT;
 CREATE TABLE #V13_Logs (Arquivo int NULL, Data nvarchar(100) NULL, Tamanho nvarchar(100) NULL);
@@ -2875,7 +2884,7 @@ RAISERROR(N'[etapa] avisos de I/O no ErrorLog', 0, 1) WITH NOWAIT;
 /* V13.1: lê só os ErrorLogs que existem (ler um número inexistente falha dentro do INSERT...EXEC) */
 DECLARE @V13_LogN int = 0;
 IF @V13_PodeLerLog = 0
-    INSERT INTO #IOWarningResults VALUES (GETDATE(), 'ASSESSMENT', N'ErrorLog não lido: exige sysadmin ou securityadmin.');
+    INSERT INTO #IOWarningResults VALUES (GETDATE(), 'ASSESSMENT', CASE WHEN @LerErrorLog = 0 THEN N'ErrorLog não lido (@LerErrorLog = 0; padrão no SQL Server 2012/2014).' ELSE N'ErrorLog não lido: exige sysadmin ou securityadmin.' END);
 WHILE @V13_PodeLerLog = 1 AND @V13_LogN <= 5
 BEGIN
     IF EXISTS (SELECT 1 FROM #V13_Logs WHERE Arquivo = @V13_LogN)
