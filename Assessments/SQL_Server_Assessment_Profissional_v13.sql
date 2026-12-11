@@ -12,6 +12,12 @@
  - Algumas informações dependem das permissões da conta de execução
    (recomendado: sysadmin ou VIEW SERVER STATE + acesso de leitura à msdb).
 
+ NOVIDADES DA V13.2 (12/2026)
+ - Mensagens "[etapa] ..." (RAISERROR WITH NOWAIT) mostram no SSMS/PowerShell em que
+   ponto a coleta está; se houver erro, a última etapa exibida indica onde parou.
+ - Novos parâmetros @LerErrorLog e @UsarDBCC (1 = padrão) para desligar a leitura do
+   ErrorLog e os DBCC LOGINFO/DBINFO se a instância não tolerar.
+
  NOVIDADES DA V13.1 (12/2026)
  - Correção: no SQL Server 2014 o .ps1 falhava no fim com "A severe error occurred
    on the current command" (o script terminava, mas o HTML era descartado). As
@@ -116,6 +122,8 @@ DECLARE @Cliente nvarchar(200) = N'';  /* nome do cliente exibido na capa do rel
 DECLARE @HtmlMaxLinhas int = 500;      /* máximo de linhas por tabela de detalhe no HTML */
 DECLARE @ColetarFragmentacao bit = 1;  /* V10: 0 = não coleta fragmentação (instâncias muito grandes / horário de pico) */
 DECLARE @FragMinPaginas int = 1000;    /* V10: ignora índices menores que isso (~8 MB) */
+DECLARE @LerErrorLog bit = 1;          /* V13.2: 0 = não lê o ErrorLog (xp_readerrorlog / xp_enumerrorlogs) */
+DECLARE @UsarDBCC bit = 1;             /* V13.2: 0 = não roda DBCC LOGINFO / DBCC DBINFO (SQL 2014 e anteriores) */
 
 /* V13: ProductMajorVersion não existe em builds antigos do 2012/2014; usa o 1º número de ProductVersion */
 DECLARE @ProductMajorVersion int =
@@ -143,7 +151,7 @@ DECLARE @ServerName nvarchar(128) =
 DECLARE @AssessmentDate datetime =
     GETDATE();
 
-DECLARE @ScriptVersao nvarchar(20) = N'v13.1';
+DECLARE @ScriptVersao nvarchar(20) = N'v13.2';
 
 /* Fim do suporte estendido Microsoft por versão principal (NULL = não mapeado) */
 DECLARE @FimSuporte date =
@@ -170,7 +178,7 @@ BEGIN
 END;
 
 PRINT '==============================================================';
-PRINT ' SQL SERVER ASSESSMENT / DISCOVERY - V13';
+PRINT ' SQL SERVER ASSESSMENT / DISCOVERY - ' + UPPER(@ScriptVersao);
 PRINT ' SQL Server: ' + ISNULL(@ProductVersion,'N/D');
 PRINT ' Product Level: ' + ISNULL(@ProductLevel,'N/D');
 PRINT ' Edition: ' + ISNULL(@Edition,'N/D');
@@ -370,6 +378,7 @@ DECLARE @Dashboard_HostRelease nvarchar(128) = N'N/D';
 
 /* V13: sys.dm_os_host_info existe a partir do SQL Server 2017. Nas versões anteriores
    as mesmas colunas vêm de sys.dm_os_windows_info + @@VERSION. */
+RAISERROR(N'[etapa] 02 sistema operacional (dm_os_windows_info / host_info)', 0, 1) WITH NOWAIT;
 CREATE TABLE #V13_Host
 (
     host_platform nvarchar(256) NULL, host_distribution nvarchar(256) NULL, host_release nvarchar(256) NULL,
@@ -382,7 +391,8 @@ DECLARE @V13_Sql nvarchar(max), @V13_Txt nvarchar(4000), @V13_Pos int, @V13_Fim 
    (.ps1/SqlClient) como "A severe error occurred on the current command" e descartar o HTML (visto no 2014).
    Por isso essas chamadas só rodam quando a conta tem permissão e o alvo existe (ErrorLog, database acessível). */
 DECLARE @V13_Sysadmin bit = CASE WHEN IS_SRVROLEMEMBER('sysadmin') = 1 THEN 1 ELSE 0 END;
-DECLARE @V13_PodeLerLog bit = CASE WHEN IS_SRVROLEMEMBER('sysadmin') = 1 OR IS_SRVROLEMEMBER('securityadmin') = 1 THEN 1 ELSE 0 END;
+DECLARE @V13_PodeLerLog bit = CASE WHEN @LerErrorLog = 1 AND (IS_SRVROLEMEMBER('sysadmin') = 1 OR IS_SRVROLEMEMBER('securityadmin') = 1) THEN 1 ELSE 0 END;
+RAISERROR(N'[etapa] lista de ErrorLogs (xp_enumerrorlogs)', 0, 1) WITH NOWAIT;
 CREATE TABLE #V13_Logs (Arquivo int NULL, Data nvarchar(100) NULL, Tamanho nvarchar(100) NULL);
 IF @V13_PodeLerLog = 1
 BEGIN
@@ -441,6 +451,7 @@ DECLARE @Dashboard_StatusCritico int =
     + CASE WHEN @Dashboard_SuspectPages > 0 THEN 1 ELSE 0 END;
 
 /* Indicadores adicionais para o relatório HTML */
+RAISERROR(N'[etapa] dm_os_sys_info (colunas 2016+)', 0, 1) WITH NOWAIT;
 DECLARE @K_Sockets int, @K_CoresPorSocket int, @K_Numa int, @K_StartTime datetime;
 SELECT @K_StartTime = sqlserver_start_time FROM sys.dm_os_sys_info;
 
@@ -473,6 +484,7 @@ IF @V13_MemModel IS NULL
 
 /* Sockets/cores nas versões antigas: mensagem de inicialização do ErrorLog
    "SQL Server detected 2 sockets with 8 cores per socket ..." (1º número = sockets, 2º = cores por socket) */
+RAISERROR(N'[etapa] sockets/cores no ErrorLog (xp_readerrorlog)', 0, 1) WITH NOWAIT;
 IF @K_Sockets IS NULL AND @V13_PodeLerLog = 1
 BEGIN
 BEGIN TRY
@@ -502,6 +514,7 @@ BEGIN CATCH
 END CATCH;
 END;
 
+RAISERROR(N'[etapa] indicadores (jobs, log shipping)', 0, 1) WITH NOWAIT;
 DECLARE @K_MaxServerMemoryMB bigint =
     (SELECT CONVERT(bigint, value_in_use) FROM sys.configurations WHERE name = 'max server memory (MB)');
 DECLARE @K_DataGB decimal(18,2) =
@@ -757,6 +770,7 @@ UNION ALL
 SELECT N'02 - Hardware', N'Lock Pages in Memory', CASE WHEN @V13_MemModel = N'CONVENTIONAL' THEN N'NÃO' ELSE N'SIM (' + @V13_MemModel + N')' END,
        N'INFO', N'Modelo de memória do SQL Server. Avaliar LPIM em servidores dedicados com max server memory configurado.';
 
+RAISERROR(N'[etapa] Instant File Initialization', 0, 1) WITH NOWAIT;
 /* V13: a coluna instant_file_initialization_enabled existe a partir do 2016 SP1; antes, usa o ErrorLog
    ("Database Instant File Initialization: enabled/disabled", gravado na inicialização a partir do 2014 SP2/2012 SP4). */
 DECLARE @V13_IFI nvarchar(1);
@@ -1054,6 +1068,7 @@ WHERE d.database_id > 4
 
 /* V13: DATABASEPROPERTYEX(LastGoodCheckDbTime) existe a partir do 2016 SP2 (antes retorna NULL).
    Nas versões antigas o último CHECKDB com sucesso vem do DBCC DBINFO (dbi_dbccLastKnownGood). */
+RAISERROR(N'[etapa] último CHECKDB (DBCC DBINFO no 2014)', 0, 1) WITH NOWAIT;
 CREATE TABLE #V13_CheckDB (database_id int NOT NULL, LastGood datetime NULL);
 IF DATABASEPROPERTYEX(N'master', 'LastGoodCheckDbTime') IS NOT NULL
     INSERT INTO #V13_CheckDB (database_id, LastGood)
@@ -1063,7 +1078,7 @@ BEGIN
     CREATE TABLE #V13_DbInfo (ParentObject nvarchar(255) NULL, [Object] nvarchar(255) NULL, Field nvarchar(255) NULL, [VALUE] nvarchar(255) NULL);
     DECLARE @V13_CkDb sysname, @V13_CkId int;
     DECLARE curV13Ck CURSOR LOCAL FAST_FORWARD FOR
-        SELECT name, database_id FROM sys.databases WHERE state_desc = 'ONLINE' AND HAS_DBACCESS(name) = 1 AND source_database_id IS NULL AND user_access_desc = 'MULTI_USER'
+        SELECT name, database_id FROM sys.databases WHERE @UsarDBCC = 1 AND state_desc = 'ONLINE' AND HAS_DBACCESS(name) = 1 AND source_database_id IS NULL AND user_access_desc = 'MULTI_USER'
               AND (replica_id IS NULL OR EXISTS (SELECT 1 FROM sys.dm_hadr_availability_replica_states ars
                                                  WHERE ars.replica_id = sys.databases.replica_id AND ars.is_local = 1 AND ars.role_desc = 'PRIMARY'))
         ORDER BY name;
@@ -1269,6 +1284,7 @@ BEGIN TRY
     INTO #D17_VLF
     WHERE 1 = 0;
 
+    RAISERROR(N'[etapa] VLFs (DBCC LOGINFO no 2014)', 0, 1) WITH NOWAIT;
     /* V13: sys.dm_db_log_info existe a partir do 2016 SP2; antes, DBCC LOGINFO por database */
     IF OBJECT_ID(N'sys.dm_db_log_info') IS NOT NULL
         EXEC sys.sp_executesql N'INSERT INTO #D17_VLF (DatabaseName, file_id, VLFCount)
@@ -1287,7 +1303,7 @@ BEGIN TRY
                                    FSeqNo bigint NULL, [Status] int NULL, Parity int NULL, CreateLSN numeric(38,0) NULL);
         DECLARE @V13_LogDb sysname;
         DECLARE curV13Log CURSOR LOCAL FAST_FORWARD FOR
-            SELECT name FROM sys.databases WHERE state_desc = 'ONLINE' AND HAS_DBACCESS(name) = 1 AND source_database_id IS NULL AND user_access_desc = 'MULTI_USER'
+            SELECT name FROM sys.databases WHERE @UsarDBCC = 1 AND state_desc = 'ONLINE' AND HAS_DBACCESS(name) = 1 AND source_database_id IS NULL AND user_access_desc = 'MULTI_USER'
               AND (replica_id IS NULL OR EXISTS (SELECT 1 FROM sys.dm_hadr_availability_replica_states ars
                                                  WHERE ars.replica_id = sys.databases.replica_id AND ars.is_local = 1 AND ars.role_desc = 'PRIMARY'))
             ORDER BY name;
@@ -1433,6 +1449,7 @@ BEGIN CATCH
     INSERT INTO #ColetaErros (Secao, Mensagem) VALUES (N'19 - Política de senha', ERROR_MESSAGE());
 END CATCH;
 
+RAISERROR(N'[etapa] objetos e fragmentação', 0, 1) WITH NOWAIT;
 /* ---------- 20 - Objetos e fragmentação (loop por database) ---------- */
 CREATE TABLE #D20_Objetos (
     ObjDatabase sysname, ObjTabelas int, ObjViews int, ObjProcedures int, ObjFunctions int,
@@ -2528,6 +2545,7 @@ BEGIN TRY
            CONVERT(decimal(18,2), NULL) AS AvailableGB
     INTO #D08_Drives
     WHERE 1 = 0;
+    RAISERROR(N'[etapa] unidades (xp_fixeddrives no 2014)', 0, 1) WITH NOWAIT;
     /* V13: sys.dm_os_enumerate_fixed_drives existe a partir do 2017; antes, xp_fixeddrives */
     IF OBJECT_ID(N'sys.dm_os_enumerate_fixed_drives') IS NOT NULL
         EXEC sys.sp_executesql N'INSERT INTO #D08_Drives (fixed_drive_path, drive_type_desc, AvailableGB)
@@ -2576,6 +2594,7 @@ BEGIN TRY
            CONVERT(decimal(18,2), NULL) AS ReservedSpaceMB
     INTO #D09_VersionStore
     WHERE 1 = 0;
+    RAISERROR(N'[etapa] version store', 0, 1) WITH NOWAIT;
     /* V13: sys.dm_tran_version_store_space_usage não existe no 2014 e anteriores; mostra o total do version store */
     IF OBJECT_ID(N'sys.dm_tran_version_store_space_usage') IS NOT NULL
         EXEC sys.sp_executesql N'INSERT INTO #D09_VersionStore (DatabaseName, reserved_page_count, ReservedSpaceMB)
@@ -2846,6 +2865,7 @@ END CATCH;
 
 /* Avisos de I/O > 15 segundos nos seis logs mais recentes. */
 CREATE TABLE #IOWarningResults(LogDate datetime,ProcessInfo nvarchar(128),LogText nvarchar(4000));
+RAISERROR(N'[etapa] avisos de I/O no ErrorLog', 0, 1) WITH NOWAIT;
 /* V13.1: lê só os ErrorLogs que existem (ler um número inexistente falha dentro do INSERT...EXEC) */
 DECLARE @V13_LogN int = 0;
 IF @V13_PodeLerLog = 0
@@ -3078,6 +3098,7 @@ END;
 
 END; /* IF @Modo IN (1,3) */
 
+RAISERROR(N'[etapa] exibição e montagem do HTML', 0, 1) WITH NOWAIT;
 /* ============================================================================
    EXIBIÇÃO DOS DETALHAMENTOS (SSMS) + MONTAGEM DO RELATÓRIO HTML
 ============================================================================ */
