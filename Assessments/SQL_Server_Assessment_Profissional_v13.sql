@@ -12,6 +12,15 @@
  - Algumas informações dependem das permissões da conta de execução
    (recomendado: sysadmin ou VIEW SERVER STATE + acesso de leitura à msdb).
 
+ NOVIDADES DA V13.1 (12/2026)
+ - Correção: no SQL Server 2014 o .ps1 falhava no fim com "A severe error occurred
+   on the current command" (o script terminava, mas o HTML era descartado). As
+   chamadas xp_readerrorlog, xp_fixeddrives, DBCC LOGINFO e DBCC DBINFO agora só
+   rodam com permissão e em alvos válidos: ErrorLogs que existem (xp_enumerrorlogs),
+   databases ONLINE, acessíveis, MULTI_USER, sem snapshot e, em AG, só na primária.
+ - .ps1: se o SQL Server devolver esse erro depois de o HTML já ter sido lido, grava
+   o relatório mesmo assim e mostra o aviso.
+
  NOVIDADES DA V13
  - Compatível com SQL Server 2012, 2014 e 2016 (antes: somente 2017+), sem
    mudar as colunas e seções da saída (o gerador .rpt -> HTML e o .ps1 seguem
@@ -134,7 +143,7 @@ DECLARE @ServerName nvarchar(128) =
 DECLARE @AssessmentDate datetime =
     GETDATE();
 
-DECLARE @ScriptVersao nvarchar(20) = N'v13';
+DECLARE @ScriptVersao nvarchar(20) = N'v13.1';
 
 /* Fim do suporte estendido Microsoft por versão principal (NULL = não mapeado) */
 DECLARE @FimSuporte date =
@@ -250,6 +259,7 @@ IF OBJECT_ID('tempdb..#V13_LogInfo') IS NOT NULL DROP TABLE #V13_LogInfo;
 IF OBJECT_ID('tempdb..#V13_FixedDrives') IS NOT NULL DROP TABLE #V13_FixedDrives;
 IF OBJECT_ID('tempdb..#V13_Cols') IS NOT NULL DROP TABLE #V13_Cols;
 IF OBJECT_ID('tempdb..#V13_CpuPts') IS NOT NULL DROP TABLE #V13_CpuPts;
+IF OBJECT_ID('tempdb..#V13_Logs') IS NOT NULL DROP TABLE #V13_Logs;
 
 /* Registro das seções de detalhe (usado para exibir no SSMS e montar o HTML) */
 CREATE TABLE #Secoes
@@ -368,6 +378,23 @@ CREATE TABLE #V13_Host
 /* Leitura do ErrorLog (fallbacks das versões antigas) */
 CREATE TABLE #V13_ErrLog (LogDate datetime NULL, ProcessInfo nvarchar(128) NULL, LogText nvarchar(4000) NULL);
 DECLARE @V13_Sql nvarchar(max), @V13_Txt nvarchar(4000), @V13_Pos int, @V13_Fim int;
+/* V13.1: falha de xp_* ou DBCC dentro de INSERT...EXEC, mesmo tratada no TRY/CATCH, pode chegar ao cliente
+   (.ps1/SqlClient) como "A severe error occurred on the current command" e descartar o HTML (visto no 2014).
+   Por isso essas chamadas só rodam quando a conta tem permissão e o alvo existe (ErrorLog, database acessível). */
+DECLARE @V13_Sysadmin bit = CASE WHEN IS_SRVROLEMEMBER('sysadmin') = 1 THEN 1 ELSE 0 END;
+DECLARE @V13_PodeLerLog bit = CASE WHEN IS_SRVROLEMEMBER('sysadmin') = 1 OR IS_SRVROLEMEMBER('securityadmin') = 1 THEN 1 ELSE 0 END;
+CREATE TABLE #V13_Logs (Arquivo int NULL, Data nvarchar(100) NULL, Tamanho nvarchar(100) NULL);
+IF @V13_PodeLerLog = 1
+BEGIN
+    BEGIN TRY
+        INSERT INTO #V13_Logs EXEC master.sys.xp_enumerrorlogs;
+    END TRY
+    BEGIN CATCH
+        INSERT INTO #ColetaErros (Secao, Mensagem) VALUES (N'ErrorLog - lista de arquivos', ERROR_MESSAGE());
+    END CATCH;
+END;
+IF NOT EXISTS (SELECT 1 FROM #V13_Logs WHERE Arquivo = 0)
+    SET @V13_PodeLerLog = 0;
 BEGIN TRY
     IF OBJECT_ID(N'sys.dm_os_host_info') IS NOT NULL
         EXEC sys.sp_executesql N'INSERT INTO #V13_Host SELECT host_platform, host_distribution, host_release, host_service_pack_level, host_sku, os_language_version FROM sys.dm_os_host_info;';
@@ -446,7 +473,7 @@ IF @V13_MemModel IS NULL
 
 /* Sockets/cores nas versões antigas: mensagem de inicialização do ErrorLog
    "SQL Server detected 2 sockets with 8 cores per socket ..." (1º número = sockets, 2º = cores por socket) */
-IF @K_Sockets IS NULL
+IF @K_Sockets IS NULL AND @V13_PodeLerLog = 1
 BEGIN
 BEGIN TRY
     DELETE FROM #V13_ErrLog;
@@ -746,7 +773,8 @@ BEGIN TRY
     BEGIN
         BEGIN TRY
             DELETE FROM #V13_ErrLog;
-            INSERT INTO #V13_ErrLog EXEC master.dbo.xp_readerrorlog 0, 1, N'Instant File Initialization';
+            IF @V13_PodeLerLog = 1
+                INSERT INTO #V13_ErrLog EXEC master.dbo.xp_readerrorlog 0, 1, N'Instant File Initialization';
             SELECT TOP (1) @V13_IFI = CASE WHEN LogText LIKE N'%: enabled%' THEN N'Y' WHEN LogText LIKE N'%: disabled%' THEN N'N' END
             FROM #V13_ErrLog ORDER BY LogDate DESC;
         END TRY
@@ -1035,7 +1063,10 @@ BEGIN
     CREATE TABLE #V13_DbInfo (ParentObject nvarchar(255) NULL, [Object] nvarchar(255) NULL, Field nvarchar(255) NULL, [VALUE] nvarchar(255) NULL);
     DECLARE @V13_CkDb sysname, @V13_CkId int;
     DECLARE curV13Ck CURSOR LOCAL FAST_FORWARD FOR
-        SELECT name, database_id FROM sys.databases WHERE state_desc = 'ONLINE' AND HAS_DBACCESS(name) = 1 ORDER BY name;
+        SELECT name, database_id FROM sys.databases WHERE state_desc = 'ONLINE' AND HAS_DBACCESS(name) = 1 AND source_database_id IS NULL AND user_access_desc = 'MULTI_USER'
+              AND (replica_id IS NULL OR EXISTS (SELECT 1 FROM sys.dm_hadr_availability_replica_states ars
+                                                 WHERE ars.replica_id = sys.databases.replica_id AND ars.is_local = 1 AND ars.role_desc = 'PRIMARY'))
+        ORDER BY name;
     OPEN curV13Ck;
     FETCH NEXT FROM curV13Ck INTO @V13_CkDb, @V13_CkId;
     WHILE @@FETCH_STATUS = 0
@@ -1256,7 +1287,10 @@ BEGIN TRY
                                    FSeqNo bigint NULL, [Status] int NULL, Parity int NULL, CreateLSN numeric(38,0) NULL);
         DECLARE @V13_LogDb sysname;
         DECLARE curV13Log CURSOR LOCAL FAST_FORWARD FOR
-            SELECT name FROM sys.databases WHERE state_desc = 'ONLINE' AND HAS_DBACCESS(name) = 1 ORDER BY name;
+            SELECT name FROM sys.databases WHERE state_desc = 'ONLINE' AND HAS_DBACCESS(name) = 1 AND source_database_id IS NULL AND user_access_desc = 'MULTI_USER'
+              AND (replica_id IS NULL OR EXISTS (SELECT 1 FROM sys.dm_hadr_availability_replica_states ars
+                                                 WHERE ars.replica_id = sys.databases.replica_id AND ars.is_local = 1 AND ars.role_desc = 'PRIMARY'))
+            ORDER BY name;
         OPEN curV13Log;
         FETCH NEXT FROM curV13Log INTO @V13_LogDb;
         WHILE @@FETCH_STATUS = 0
@@ -2502,7 +2536,10 @@ BEGIN TRY
     ELSE
     BEGIN
         CREATE TABLE #V13_FixedDrives (drive nvarchar(10) NULL, MBfree bigint NULL);
-        INSERT INTO #V13_FixedDrives EXEC master.dbo.xp_fixeddrives;
+        IF @V13_Sysadmin = 1
+            INSERT INTO #V13_FixedDrives EXEC master.dbo.xp_fixeddrives;
+        ELSE
+            INSERT INTO #ColetaErros (Secao, Mensagem) VALUES (N'08 - Unidades fixas', N'xp_fixeddrives exige sysadmin.');
         INSERT INTO #D08_Drives (fixed_drive_path, drive_type_desc, AvailableGB)
         SELECT drive + N':\', N'DRIVE_FIXED', CONVERT(decimal(18,2), MBfree / 1024.0) FROM #V13_FixedDrives;
     END;
@@ -2809,17 +2846,23 @@ END CATCH;
 
 /* Avisos de I/O > 15 segundos nos seis logs mais recentes. */
 CREATE TABLE #IOWarningResults(LogDate datetime,ProcessInfo nvarchar(128),LogText nvarchar(4000));
-BEGIN TRY
-    INSERT INTO #IOWarningResults EXEC xp_readerrorlog 0,1,N'taking longer than 15 seconds';
-    INSERT INTO #IOWarningResults EXEC xp_readerrorlog 1,1,N'taking longer than 15 seconds';
-    INSERT INTO #IOWarningResults EXEC xp_readerrorlog 2,1,N'taking longer than 15 seconds';
-    INSERT INTO #IOWarningResults EXEC xp_readerrorlog 3,1,N'taking longer than 15 seconds';
-    INSERT INTO #IOWarningResults EXEC xp_readerrorlog 4,1,N'taking longer than 15 seconds';
-    INSERT INTO #IOWarningResults EXEC xp_readerrorlog 5,1,N'taking longer than 15 seconds';
-END TRY
-BEGIN CATCH
-    INSERT INTO #IOWarningResults VALUES (GETDATE(),'ASSESSMENT',ERROR_MESSAGE());
-END CATCH;
+/* V13.1: lê só os ErrorLogs que existem (ler um número inexistente falha dentro do INSERT...EXEC) */
+DECLARE @V13_LogN int = 0;
+IF @V13_PodeLerLog = 0
+    INSERT INTO #IOWarningResults VALUES (GETDATE(), 'ASSESSMENT', N'ErrorLog não lido: exige sysadmin ou securityadmin.');
+WHILE @V13_PodeLerLog = 1 AND @V13_LogN <= 5
+BEGIN
+    IF EXISTS (SELECT 1 FROM #V13_Logs WHERE Arquivo = @V13_LogN)
+    BEGIN
+        BEGIN TRY
+            INSERT INTO #IOWarningResults EXEC master.dbo.xp_readerrorlog @V13_LogN, 1, N'taking longer than 15 seconds';
+        END TRY
+        BEGIN CATCH
+            INSERT INTO #IOWarningResults VALUES (GETDATE(),'ASSESSMENT',ERROR_MESSAGE());
+        END CATCH;
+    END;
+    SET @V13_LogN += 1;
+END;
 INSERT INTO #Secoes (Grupo, Titulo, Tabela, OrdenarPor, Descricao, ColunasLargas)
 VALUES (N'15', N'Avisos de I/O > 15 s no ErrorLog', N'#IOWarningResults', N'LogDate DESC', N'Ocorrências de "taking longer than 15 seconds" nos seis ErrorLogs mais recentes.', N'LogText');
 
@@ -3902,4 +3945,5 @@ IF OBJECT_ID('tempdb..#V13_LogInfo') IS NOT NULL DROP TABLE #V13_LogInfo;
 IF OBJECT_ID('tempdb..#V13_FixedDrives') IS NOT NULL DROP TABLE #V13_FixedDrives;
 IF OBJECT_ID('tempdb..#V13_Cols') IS NOT NULL DROP TABLE #V13_Cols;
 IF OBJECT_ID('tempdb..#V13_CpuPts') IS NOT NULL DROP TABLE #V13_CpuPts;
+IF OBJECT_ID('tempdb..#V13_Logs') IS NOT NULL DROP TABLE #V13_Logs;
 GO

@@ -118,8 +118,9 @@ try {
         $cmd = $conn.CreateCommand()
         $cmd.CommandText    = $lote
         $cmd.CommandTimeout = $TimeoutSegundos
-        $r = $cmd.ExecuteReader()
+        $r = $null
         try {
+            $r = $cmd.ExecuteReader()
             do {
                 $iXml = -1; $iTxt = -1
                 for ($i = 0; $i -lt $r.FieldCount; $i++) {
@@ -134,7 +135,17 @@ try {
                 }
             } while ($r.NextResult())
         }
-        finally { $r.Close() }
+        catch [System.Data.SqlClient.SqlException] {
+            # v13.1: o SQL Server pode sinalizar "A severe error occurred on the current command" por um erro já
+            # tratado no TRY/CATCH do script. Se o HTML já foi lido, grava assim mesmo; senão, interrompe.
+            if ($html -or $partes.Count -gt 0) {
+                Write-Warning ("O SQL Server retornou um erro depois do relatório (o HTML foi gravado mesmo assim): {0}" -f $_.Exception.Message)
+            } else {
+                Write-Warning 'Rode o .sql no SSMS nesta instância e envie a aba Mensagens para identificar a etapa que falhou.'
+                throw
+            }
+        }
+        finally { if ($r) { $r.Close() } }
     }
 }
 finally { $conn.Close() }
