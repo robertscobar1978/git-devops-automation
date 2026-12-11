@@ -151,7 +151,7 @@ DECLARE @ServerName nvarchar(128) =
 DECLARE @AssessmentDate datetime =
     GETDATE();
 
-DECLARE @ScriptVersao nvarchar(20) = N'v13.2';
+DECLARE @ScriptVersao nvarchar(20) = N'v13.3';
 
 /* Fim do suporte estendido Microsoft por versão principal (NULL = não mapeado) */
 DECLARE @FimSuporte date =
@@ -521,6 +521,7 @@ DECLARE @K_DataGB decimal(18,2) =
     (SELECT SUM(CONVERT(bigint, size)) / 128.0 / 1024.0 FROM sys.master_files WHERE type = 0);
 DECLARE @K_LogGB decimal(18,2) =
     (SELECT SUM(CONVERT(bigint, size)) / 128.0 / 1024.0 FROM sys.master_files WHERE type = 1);
+RAISERROR(N'[etapa] indicadores - jobs com falha', 0, 1) WITH NOWAIT;
 DECLARE @K_JobsFalha int = 0;
 BEGIN TRY
     SELECT @K_JobsFalha = COUNT(*)
@@ -539,6 +540,7 @@ BEGIN CATCH
 END CATCH;
 
 
+RAISERROR(N'[etapa] indicadores - log shipping', 0, 1) WITH NOWAIT;
 /* V11: Log shipping (indicador da capa e da guia Alta Disponibilidade) */
 DECLARE @K_LSPrim int = 0, @K_LSSec int = 0, @K_LSMon int = 0;
 BEGIN TRY
@@ -557,6 +559,7 @@ BEGIN
    DASHBOARD EXECUTIVO - RESULTSET 01
    IDENTIFICAÇÃO | SISTEMA OPERACIONAL | TOPOLOGIA | RECURSOS | ASSESSMENT
 ============================================================================= */
+RAISERROR(N'[etapa] dashboard executivo', 0, 1) WITH NOWAIT;
 SELECT *
 INTO #Dashboard
 FROM
@@ -679,6 +682,7 @@ UNION ALL SELECT
     'Quantidade de critérios automáticos críticos.'
 ) AS D;
 
+RAISERROR(N'[etapa] dashboard - exibição', 0, 1) WITH NOWAIT;
 IF @SomenteHTML = 0
     SELECT ID, Categoria, Indicador, Valor, Status, Observacao
     FROM #Dashboard
@@ -696,6 +700,7 @@ END;
 
 IF @Modo IN (1,3)
 BEGIN
+RAISERROR(N'[etapa] checklist 01 - instância', 0, 1) WITH NOWAIT;
 /* ============================================================================
    TABELAS TEMPORÁRIAS CENTRAIS
 ============================================================================ */
@@ -749,6 +754,7 @@ UNION ALL
 SELECT N'01 - Instância', N'Uptime (dias)', CONVERT(nvarchar(30), DATEDIFF(day, @K_StartTime, GETDATE())), N'INFO',
        N'Dias desde o último início do serviço. DMVs cumulativas (waits, I/O, índices) refletem este período.';
 
+RAISERROR(N'[etapa] checklist 02 - hardware', 0, 1) WITH NOWAIT;
 /* ============================================================================
    02 - SO / HARDWARE / SERVIÇOS
 ============================================================================ */
