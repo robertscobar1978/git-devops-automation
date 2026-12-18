@@ -83,7 +83,7 @@ param(
     [string[]]$ArquivoColeta = @(),
 
     # Versão principal recomendada como destino de upgrade.
-    [string]$VersaoDestino = '17',
+    [string]$VersaoDestino = '18',
 
     # Abre o relatório no navegador ao final.
     [switch]$Abrir
@@ -536,7 +536,7 @@ function Gerar-Html($D) {
     $s = $D.Servidor
     $nome = "$(G $s 'name')"; $fqdn = "$(G $s 'fullyQualifiedDomainName')"
     $temDb = ("$($D.DbStatus)" -eq 'Coletado')
-    $dest = "$($D.VersaoDestino)"; if (-not $dest) { $dest = '17' }
+    $dest = "$($D.VersaoDestino)"; if (-not $dest) { $dest = '18' }
 
     # --- Parâmetros (pg_settings tem prioridade; sem banco usa os parâmetros do Azure)
     $Set = @{}; foreach ($r in (Rows $D 'parametros')) { $Set["$($r.name)"] = $r }
@@ -556,6 +556,7 @@ function Gerar-Html($D) {
     $verAz = "$(G $s 'version')"; $verMin = "$(G $s 'minorVersion')"
     $versao = if ($vr) { "$($vr.versao)" -replace '\s*\(.*$', '' } elseif ($verMin) { $verMin } else { $verAz }
     $major = if ($verAz -match '^(\d+)') { $Matches[1] } elseif ("$versao" -match '^(\d+)') { $Matches[1] } else { '' }
+    $jaNoDestino = ($major -and [int]$major -ge [int]$dest)
     $ciclo = if ($major -and $Script:CicloPg.Contains($major)) { $Script:CicloPg[$major] } else { $null }
     $tier = "$(G $s 'sku.tier')"; $skuN = "$(G $s 'sku.name')"; $rec = Sku-Recursos $skuN
     $stGB = Int (G $s 'storage.storageSizeGb'); $iops = G $s 'storage.iops'; $stTier = "$(G $s 'storage.tier')"; $stType = "$(G $s 'storage.type')"
@@ -997,13 +998,14 @@ function Gerar-Html($D) {
     [void]$out.Append((ChecksArea 'upgrade'))
     $rows = foreach ($k in $Script:CicloPg.Keys) { $c = $Script:CicloPg[$k]; [pscustomobject]@{ 'Versão' = $(if ($k -eq $major) { "$k (este servidor)" } else { $k }); 'Fim do suporte padrão' = (& $dfmt $c.Padrao); 'Cobrança do suporte estendido' = $(if ($c.Cobranca) { & $dfmt $c.Cobranca } else { '-' }); 'Fim do suporte estendido' = $(if ($c.Estendido) { & $dfmt $c.Estendido } else { '-' }) } }
     [void]$out.Append('<div class="sub-h">Ciclo de vida das versões no Azure</div>' + (Tbl $rows 'Versão', 'Fim do suporte padrão', 'Cobrança do suporte estendido', 'Fim do suporte estendido' -Data))
+    if ($jaNoDestino) { [void]$out.Append('<div class="sub-h">Roteiro recomendado</div><div class="card"><p style="margin:0">O servidor já está no PostgreSQL ' + (Esc $major) + ', versão principal mais recente recomendada. Não há upgrade de versão principal a planejar; manter as versões menores em dia pela janela de manutenção do Azure.</p></div>') } else {
     [void]$out.Append('<div class="sub-h">Roteiro recomendado</div><div class="card"><ol style="margin:0;padding-left:18px">' +
         '<li>Corrigir os pontos de prontidão acima (réplicas de leitura, slots lógicos, índices inválidos, senhas MD5) e listar as extensões de cada banco.</li>' +
         '<li>Testar: restaurar uma cópia point-in-time deste servidor (Backup e restauração &gt; Restaurar), fazer o upgrade da cópia para o PostgreSQL ' + (Esc $dest) + ' e validar as aplicações e o tempo de indisponibilidade.</li>' +
         '<li>Na cópia atualizada: rodar <code>ANALYZE</code> em todos os bancos (o upgrade não leva as estatísticas do otimizador) e <code>ALTER EXTENSION ... UPDATE</code> nas extensões não nativas.</li>' +
         '<li>Antes do upgrade em produção: comunicar a janela, remover réplicas de leitura e slots lógicos. O Azure faz um backup automático antes de iniciar.</li>' +
         '<li>Executar o upgrade in-place: portal (Visão geral &gt; Atualizar) ou <code>az postgres flexible-server upgrade -g ' + (Esc (G $s 'resourceGroup')) + ' -n ' + (Esc $nome) + ' --version ' + (Esc $dest) + '</code>. Há indisponibilidade durante o processo e não existe downgrade (volta só por restauração em novo servidor).</li>' +
-        '<li>Após o upgrade: <code>ANALYZE</code>, atualizar extensões, recriar réplicas/slots e acompanhar métricas e logs por alguns dias.</li></ol></div>')
+        '<li>Após o upgrade: <code>ANALYZE</code>, atualizar extensões, recriar réplicas/slots e acompanhar métricas e logs por alguns dias.</li></ol></div>') }
     [void]$out.Append('<p class="fonte">Fontes: <a href="https://learn.microsoft.com/azure/postgresql/configure-maintain/concepts-version-policy">Azure Database for PostgreSQL version policy</a>; <a href="https://learn.microsoft.com/azure/postgresql/configure-maintain/extended-support">Extended support</a>; <a href="https://learn.microsoft.com/azure/postgresql/flexible-server/concepts-major-version-upgrade">Major version upgrade</a>. Datas conferidas em 16/12/2026 (ajustáveis na tabela $CicloPg do script).</p>')
     [void]$out.Append('</section></div>')
 
